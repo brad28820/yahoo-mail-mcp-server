@@ -708,3 +708,224 @@ test('Signed attachment download tokens enforce expiry, signature integrity, and
         else process.env.OAUTH_CLIENT_SECRET = prevSecret;
     }
 });
+
+test('htmlToText strips tracking query params and omits ultra-long opaque redirect URLs', () => {
+    const trackedHtml = '<p><a href="https://shop.example.com/order?id=42&utm_source=email&utm_medium=promo&fbclid=xyz123">Track Order</a></p>';
+    assert.equal(htmlToText(trackedHtml), 'Track Order (https://shop.example.com/order?id=42)');
+
+    const longOpaque = 'https://clicks.example.com/r/' + 'a'.repeat(200);
+    const opaqueHtml = `<p><a href="${longOpaque}">Unsubscribe</a></p>`;
+    assert.equal(htmlToText(opaqueHtml), 'Unsubscribe');
+});
+
+test('readEmails selectively fetches only HEADER + text/HTML parts for emails with large attachments (>= 512 KB)', async () => {
+    const fetchCalls = [];
+    const headerStr = [
+        'From: Sender <sender@example.com>',
+        'To: bradsmith28820@yahoo.com',
+        'Subject: Huge PDF Attachment',
+        'Date: Tue, 8 Dec 2026 12:00:00 +0000',
+        ''
+    ].join('\r\n');
+    const plainPartStr = 'Please review the attached 3 MB report.';
+    const struct = [
+        { type: 'mixed' },
+        [
+            { type: 'alternative' },
+            [{ partID: '1.1', type: 'text', subtype: 'plain', encoding: '7BIT', params: { charset: 'utf-8' }, size: plainPartStr.length }],
+            [{ partID: '1.2', type: 'text', subtype: 'html', encoding: '7BIT', params: { charset: 'utf-8' }, size: 60 }]
+        ],
+        [{
+            partID: '2',
+            type: 'application',
+            subtype: 'pdf',
+            disposition: { type: 'ATTACHMENT', params: { filename: 'annual-report.pdf' } },
+            encoding: 'BASE64',
+            size: 3 * 1024 * 1024
+        }]
+    ];
+
+    const customImap = {
+        openBox: (folder, ro, cb) => process.nextTick(() => cb(null, { name: folder })),
+        fetch: (source, options) => {
+            fetchCalls.push({ source, options });
+            const emitter = new EventEmitter();
+            process.nextTick(() => {
+                const msg = new EventEmitter();
+                emitter.emit('message', msg, 1);
+
+                if (Array.isArray(options.bodies)) {
+                    for (const which of options.bodies) {
+                        const s = new PassThrough();
+                        msg.emit('body', s, { which });
+                        if (which === 'HEADER') s.end(Buffer.from(headerStr, 'utf8'));
+                        else if (which === '1.1') s.end(Buffer.from(plainPartStr, 'utf8'));
+                        else if (which === '1.2') s.end(Buffer.from('<p>Please review the attached 3 MB report.</p>', 'utf8'));
+                    }
+                }
+
+                msg.emit('attributes', { uid: 901001, flags: ['\\Seen'], size: 3_200_000, struct });
+                msg.emit('end');
+                emitter.emit('end');
+            });
+            return emitter;
+        },
+        end: () => {}
+    };
+
+    const server = new YahooMailMCPServer();
+    server.createImapConnection = async () => customImap;
+
+    const res = await server.readEmails([901001], 'INBOX');
+    const text = res.content[0].text;
+
+    assert.equal(fetchCalls.length, 2, 'Should run BODYSTRUCTURE inspection then selective part fetch');
+    assert.equal(fetchCalls[0].options.bodies, undefined);
+    assert.deepEqual(fetchCalls[1].options.bodies, ['HEADER', '1.1', '1.2']);
+    assert.match(text, /Please review the attached 3 MB report\./);
+    assert.match(text, /\[Part 2\] annual-report\.pdf \(application\/pdf, 3145728 bytes\)/);
+});
+
+test('modifyEmails batches all UIDs in one IMAP call and falls back per-UID on batch error', async () => {
+    const server = new YahooMailMCPServer();
+
+    // 1. Batch success -> single IMAP operation call
+    const batchCalls = [];
+    server.createImapConnection = async () => ({
+        openBox: (f, ro, cb) => process.nextTick(() => cb(null, {})),
+        addFlags: (source, flag, cb) => {
+            batchCalls.push({ source, flag });
+            process.nextTick(() => cb(null));
+        },
+        end: () => {}
+    });
+
+    const okRes = await server.markAsRead([101, 102, 103], 'INBOX');
+    assert.equal(batchCalls.length, 1);
+    assert.equal(batchCalls[0].source, '101,102,103');
+    assert.match(okRes.content[0].text, /Successfully marked as read 3 email\(s\)/);
+
+    // 2. Batch error -> falls back to individual UIDs and reports partial success
+    const fallbackCalls = [];
+    server.createImapConnection = async () => ({
+        openBox: (f, ro, cb) => process.nextTick(() => cb(null, {})),
+        addFlags: (source, flag, cb) => {
+            fallbackCalls.push(source);
+            process.nextTick(() => {
+                if (source.includes(',') || source === '202') cb(new Error('UID not found'));
+                else cb(null);
+            });
+        },
+        end: () => {}
+    });
+
+    const partialRes = await server.markAsRead([201, 202, 203], 'INBOX');
+    assert.deepEqual(fallbackCalls, ['201,202,203', '201', '202', '203']);
+    assert.match(partialRes.content[0].text, /2 of 3/);
+    assert.match(partialRes.content[0].text, /Failed: 202/);
+});
+
+test('createDraft uses literal \\Draft flag and getReplyContext fetches headers only', async () => {
+    const prevEmail = process.env.YAHOO_EMAIL;
+    process.env.YAHOO_EMAIL = 'bradsmith28820@yahoo.com';
+
+    try {
+        const server = new YahooMailMCPServer();
+        const headerOnlyRaw = [
+            'From: Alice <alice@example.com>',
+            'To: bradsmith28820@yahoo.com',
+            'Subject: Project Update',
+            'Message-ID: <msg-123@example.com>',
+            ''
+        ].join('\r\n');
+
+        const fetchOptionsSeen = [];
+        const appendCalls = [];
+
+        server.createImapConnection = async () => ({
+            openBox: (f, ro, cb) => process.nextTick(() => cb(null, {})),
+            fetch: (source, options) => {
+                fetchOptionsSeen.push(options);
+                const emitter = new EventEmitter();
+                process.nextTick(() => {
+                    const msg = new EventEmitter();
+                    emitter.emit('message', msg, 1);
+                    const s = new PassThrough();
+                    msg.emit('body', s, { which: options.bodies });
+                    s.end(Buffer.from(headerOnlyRaw, 'utf8'));
+                    msg.emit('end');
+                    emitter.emit('end');
+                });
+                return emitter;
+            },
+            append: (rawMsg, opts, cb) => {
+                appendCalls.push(opts);
+                process.nextTick(() => cb(null));
+            },
+            end: () => {}
+        });
+
+        const res = await server.createDraft({ replyToUid: 555, body: 'Sounds good!' });
+        const data = JSON.parse(res.content[0].text);
+
+        assert.equal(fetchOptionsSeen.length, 1);
+        assert.match(fetchOptionsSeen[0].bodies, /^HEADER\.FIELDS/, 'getReplyContext must fetch headers only');
+        assert.equal(appendCalls.length, 1);
+        assert.deepEqual(appendCalls[0].flags, ['\\Draft'], 'Draft flag must include literal backslash');
+        assert.equal(data.status, 'draft_created');
+        assert.equal(data.subject, 'Re: Project Update');
+        assert.equal(data.inReplyTo, '<msg-123@example.com>');
+    } finally {
+        if (prevEmail === undefined) delete process.env.YAHOO_EMAIL;
+        else process.env.YAHOO_EMAIL = prevEmail;
+    }
+});
+
+test('searchEmails supports body, flaggedOnly, and offset pagination; createFolder calls imap.addBox', async () => {
+    const server = new YahooMailMCPServer();
+    let capturedCriteria = null;
+    const fetchedUids = [];
+
+    server.createImapConnection = async () => ({
+        openBox: (f, ro, cb) => process.nextTick(() => cb(null, {})),
+        search: (criteria, cb) => {
+            capturedCriteria = criteria;
+            process.nextTick(() => cb(null, [10, 20, 30, 40, 50]));
+        },
+        fetch: (uids) => {
+            fetchedUids.push(...uids);
+            const emitter = new EventEmitter();
+            process.nextTick(() => {
+                for (const u of uids) {
+                    const msg = new EventEmitter();
+                    emitter.emit('message', msg, u);
+                    const s = new PassThrough();
+                    msg.emit('body', s, {});
+                    s.end(Buffer.from(`From: a@b.com\r\nSubject: Msg ${u}\r\nDate: Tue, 8 Dec 2026 12:00:00 +0000\r\n\r\n`));
+                    msg.emit('attributes', { uid: u, flags: ['\\Flagged'], size: 512, struct: [] });
+                    msg.emit('end');
+                }
+                emitter.emit('end');
+            });
+            return emitter;
+        },
+        addBox: (name, cb) => process.nextTick(() => cb(null)),
+        end: () => {}
+    });
+
+    const res = await server.searchEmails('', { body: 'invoice', flaggedOnly: true, count: 2, offset: 1 });
+    const data = JSON.parse(res.content[0].text);
+
+    assert.deepEqual(capturedCriteria, [['TEXT', 'invoice'], 'FLAGGED']);
+    assert.deepEqual(fetchedUids, [30, 40]);
+    assert.equal(data.totalMatches, 5);
+    assert.equal(data.offset, 1);
+    assert.deepEqual(data.emails.map(e => e.uid), [40, 30]);
+    assert.equal(data.emails[0].sequenceNumber, undefined, 'Compact search output omits sequenceNumber');
+    assert.equal(data.filters, undefined, 'Compact search output omits echoed filters');
+
+    const folderRes = await server.createFolder('Receipts');
+    const folderData = JSON.parse(folderRes.content[0].text);
+    assert.equal(folderData.status, 'folder_created');
+    assert.equal(folderData.folder, 'Receipts');
+});

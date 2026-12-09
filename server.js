@@ -28,12 +28,39 @@ const pdfParse = require('pdf-parse/lib/pdf-parse.js');
 // Load environment variables from .env file (for local development)
 dotenv.config();
 
-export const DEFAULT_MAX_BODY_CHARS = parseInt(process.env.MAX_EMAIL_BODY_CHARS || '50000', 10);
+export const DEFAULT_MAX_BODY_CHARS = parseInt(process.env.MAX_EMAIL_BODY_CHARS || '20000', 10);
+export const MAX_BODY_CHARS_CAP = 50000;
 export const DEFAULT_MAX_ATTACHMENT_BYTES = parseInt(process.env.MAX_ATTACHMENT_BYTES || String(10 * 1024 * 1024), 10);
 export const DEFAULT_MAX_ATTACHMENT_TEXT_CHARS = parseInt(process.env.MAX_ATTACHMENT_TEXT_CHARS || '20000', 10);
 export const DEFAULT_MAX_INLINE_BASE64_BYTES = parseInt(process.env.MAX_INLINE_BASE64_BYTES || String(128 * 1024), 10);
 export const DEFAULT_ATTACHMENT_URL_TTL_SECONDS = parseInt(process.env.ATTACHMENT_URL_TTL_SECONDS || '900', 10);
+export const LARGE_ATTACHMENT_THRESHOLD_BYTES = parseInt(process.env.LARGE_ATTACHMENT_THRESHOLD_BYTES || String(512 * 1024), 10);
+export const AUTH_CODE_TTL_MS = 60 * 1000;
 const DEBUG_IMAP = process.env.DEBUG_IMAP === 'true';
+
+const TRACKING_QUERY_PARAM_RE = /^(utm_[a-z0-9_]+|fbclid|gclid|dclid|msclkid|yclid|mc_cid|mc_eid|mkt_tok|trk|trkemail|lipi|midtoken|mido|ref|ref_|pf_rd_[a-z0-9_]+|pd_rd_[a-z0-9_]+|qid|sr|sprefix|crid|dib|dib_tag|sc_[a-z0-9_]+|vero_id|_hsenc|_hsmi|hsctatracking|oly_anon_id|oly_enc_id|rb_clickid|s_cid|icid|ncid|ocid)$/i;
+
+/**
+ * Strip noisy marketing/tracking query parameters from URLs to save tokens in email bodies.
+ */
+export function cleanUrlForText(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    const trimmed = rawUrl.trim();
+    if (!/^https?:/i.test(trimmed)) return trimmed;
+    try {
+        const parsed = new URL(trimmed);
+        let removed = false;
+        for (const key of [...parsed.searchParams.keys()]) {
+            if (TRACKING_QUERY_PARAM_RE.test(key)) {
+                parsed.searchParams.delete(key);
+                removed = true;
+            }
+        }
+        return removed ? parsed.toString() : trimmed;
+    } catch {
+        return trimmed;
+    }
+}
 
 const TEXT_CONTENT_TYPES = new Set([
     'application/json',
@@ -60,7 +87,7 @@ export async function extractAttachmentText(buffer, contentType = '', filename =
     if (!Buffer.isBuffer(buffer)) return null;
 
     const maxChars = Number.isFinite(options.maxTextChars) && options.maxTextChars > 0
-        ? Math.min(options.maxTextChars, DEFAULT_MAX_BODY_CHARS)
+        ? Math.min(options.maxTextChars, MAX_BODY_CHARS_CAP)
         : DEFAULT_MAX_ATTACHMENT_TEXT_CHARS;
 
     const lowerType = String(contentType || '').split(';')[0].trim().toLowerCase();
@@ -138,15 +165,21 @@ export function htmlToText(html) {
     text = text.replace(/<!--[\s\S]*?-->/g, '');
     text = text.replace(/<(head|style|script|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
 
-    // Preserve link destinations for http(s) and mailto links when text differs
+    // Preserve link destinations for http(s) and mailto links when text differs,
+    // stripping tracking query parameters and omitting ultra-long opaque redirect URLs when anchor text exists
     text = text.replace(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, inner) => {
         const cleanInner = inner.replace(/<[^>]+>/g, '').trim();
-        const cleanHref = href.trim();
-        if (!cleanHref || !/^(https?:|mailto:)/i.test(cleanHref)) {
+        const rawHref = href.trim();
+        if (!rawHref || !/^(https?:|mailto:)/i.test(rawHref)) {
             return cleanInner;
         }
-        if (!cleanInner || cleanInner === cleanHref) {
-            return cleanHref;
+        const cleanHref = cleanUrlForText(rawHref);
+        if (!cleanInner || cleanInner === cleanHref || cleanInner === rawHref) {
+            return cleanHref.length > 200 ? `${cleanHref.slice(0, 197)}...` : cleanHref;
+        }
+        // Omit ultra-long opaque redirect/tracking URLs when descriptive link text is already present
+        if (cleanHref.length > 160) {
+            return cleanInner;
         }
         return `${cleanInner} (${cleanHref})`;
     });
@@ -245,6 +278,84 @@ export function extractAttachmentParts(struct) {
 
     walk(struct);
     return parts;
+}
+
+/**
+ * Inspect IMAP BODYSTRUCTURE to identify inline text/HTML parts, attachments, and nested message/rfc822 parts.
+ * Used by readEmails to avoid downloading multi-MB attachments when only the email body is needed.
+ */
+export function inspectBodyStructure(struct) {
+    const textParts = [];
+    const attachments = extractAttachmentParts(struct);
+    let hasNestedRfc822 = false;
+
+    if (!struct || !Array.isArray(struct)) {
+        return { textParts, attachments, hasNestedRfc822, totalAttachmentBytes: 0 };
+    }
+
+    const walk = (node) => {
+        if (!node) return;
+        if (Array.isArray(node)) {
+            for (const item of node) walk(item);
+            return;
+        }
+        if (typeof node !== 'object') return;
+
+        const mainType = node.type ? String(node.type).toLowerCase() : '';
+        const subType = node.subtype ? String(node.subtype).toLowerCase() : '';
+        const dispType = node.disposition?.type ? String(node.disposition.type).toLowerCase() : '';
+
+        if (mainType === 'message' && subType === 'rfc822') {
+            hasNestedRfc822 = true;
+            return;
+        }
+
+        if (mainType === 'text' && (subType === 'plain' || subType === 'html') && dispType !== 'attachment' && node.partID) {
+            textParts.push({
+                partId: String(node.partID),
+                subtype: subType,
+                encoding: node.encoding ? String(node.encoding).toLowerCase() : '7bit',
+                charset: node.params?.charset ? String(node.params.charset).toLowerCase() : 'utf-8',
+                size: typeof node.size === 'number' ? node.size : 0
+            });
+        }
+    };
+
+    walk(struct);
+    const totalAttachmentBytes = attachments.reduce((sum, a) => sum + (a.size || 0), 0);
+    return { textParts, attachments, hasNestedRfc822, totalAttachmentBytes };
+}
+
+/**
+ * Decode a single MIME part Buffer fetched directly by IMAP partID according to its Content-Transfer-Encoding.
+ */
+export function decodeMimePartBuffer(buffer, encoding = '7bit', charset = 'utf-8') {
+    const rawBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '', 'utf8');
+    const enc = String(encoding || '7bit').toLowerCase().trim();
+    let decodedBuf = rawBuf;
+
+    if (enc === 'base64') {
+        const cleaned = rawBuf.toString('ascii').replace(/\s+/g, '');
+        decodedBuf = Buffer.from(cleaned, 'base64');
+    } else if (enc === 'quoted-printable') {
+        const qp = rawBuf.toString('latin1').replace(/=\r?\n/g, '');
+        const bytes = [];
+        for (let i = 0; i < qp.length; i++) {
+            if (qp[i] === '=' && i + 2 < qp.length && /^[0-9a-fA-F]{2}$/.test(qp.slice(i + 1, i + 3))) {
+                bytes.push(parseInt(qp.slice(i + 1, i + 3), 16));
+                i += 2;
+            } else {
+                bytes.push(qp.charCodeAt(i) & 0xff);
+            }
+        }
+        decodedBuf = Buffer.from(bytes);
+    }
+
+    const cs = String(charset || 'utf-8').toLowerCase().trim();
+    if (cs === 'latin1' || cs === 'iso-8859-1' || cs === 'windows-1252') {
+        return decodedBuf.toString('latin1');
+    }
+    return decodedBuf.toString('utf8');
 }
 
 /**
@@ -506,6 +617,10 @@ class YahooMailMCPServer {
                                     type: 'string',
                                     description: 'Folder containing the emails (default: INBOX)',
                                     default: 'INBOX'
+                                },
+                                maxBodyChars: {
+                                    type: 'number',
+                                    description: 'Optional max body characters per email (default: 20,000, max: 50,000)'
                                 }
                             },
                             required: ['uids']
@@ -554,19 +669,29 @@ class YahooMailMCPServer {
                     },
                     {
                         name: 'search_emails',
-                        description: 'Search emails using UIDs with advanced filters. Returns UIDs which are permanent identifiers that don\'t change when emails are deleted. Get UIDs from results for subsequent operations.',
+                        description: 'Search emails using UIDs with advanced filters (subject/sender, body text, dates, unread/flagged status, and pagination).',
                         inputSchema: {
                             type: 'object',
                             properties: {
                                 query: {
                                     type: 'string',
-                                    description: 'Search term for subject or sender (can be empty for date-only searches)',
+                                    description: 'Search term for subject or sender (can be empty for date/body/flag-only searches)',
                                     default: ''
+                                },
+                                body: {
+                                    type: 'string',
+                                    description: 'Search term within email body/text (IMAP TEXT search)',
+                                    default: null
                                 },
                                 count: {
                                     type: 'number',
                                     description: 'Number of results to return (default: 10, max: 50)',
                                     default: 10
+                                },
+                                offset: {
+                                    type: 'number',
+                                    description: 'Number of matching emails to skip from newest (for pagination, default: 0)',
+                                    default: 0
                                 },
                                 dateFrom: {
                                     type: 'string',
@@ -586,6 +711,11 @@ class YahooMailMCPServer {
                                 unreadOnly: {
                                     type: 'boolean',
                                     description: 'Only return unread emails (default: false)',
+                                    default: false
+                                },
+                                flaggedOnly: {
+                                    type: 'boolean',
+                                    description: 'Only return flagged/starred emails (default: false)',
                                     default: false
                                 },
                                 folder: {
@@ -757,6 +887,20 @@ class YahooMailMCPServer {
                         }
                     },
                     {
+                        name: 'create_folder',
+                        description: 'Create a new IMAP folder/mailbox in your Yahoo Mail account',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                folderName: {
+                                    type: 'string',
+                                    description: 'Name of the new folder to create (e.g., "Receipts" or "Work/2026")'
+                                }
+                            },
+                            required: ['folderName']
+                        }
+                    },
+                    {
                         name: 'create_draft',
                         description: 'Create a draft email in Yahoo Mail Draft folder. Optionally provide replyToUid to create a threaded reply draft.',
                         inputSchema: {
@@ -805,78 +949,80 @@ class YahooMailMCPServer {
                             required: ['body']
                         }
                     },
-                    {
-                        name: 'reply_email',
-                        description: 'Send a threaded reply to an existing email by UID via Yahoo SMTP.',
-                        inputSchema: {
-                            type: 'object',
-                            properties: {
-                                uid: {
-                                    type: 'number',
-                                    description: 'UID of the email to reply to'
+                    ...(process.env.ENABLE_SMTP_TOOLS === 'true' ? [
+                        {
+                            name: 'reply_email',
+                            description: 'Send a threaded reply to an existing email by UID via Yahoo SMTP.',
+                            inputSchema: {
+                                type: 'object',
+                                properties: {
+                                    uid: {
+                                        type: 'number',
+                                        description: 'UID of the email to reply to'
+                                    },
+                                    body: {
+                                        type: 'string',
+                                        description: 'Reply body content (plain text or HTML when isHtml is true)'
+                                    },
+                                    folder: {
+                                        type: 'string',
+                                        description: 'Folder containing the original email (default: INBOX)',
+                                        default: 'INBOX'
+                                    },
+                                    isHtml: {
+                                        type: 'boolean',
+                                        description: 'Whether body is HTML (default: false)',
+                                        default: false
+                                    },
+                                    replyAll: {
+                                        type: 'boolean',
+                                        description: 'Reply to all original recipients (default: false)',
+                                        default: false
+                                    },
+                                    cc: {
+                                        type: 'string',
+                                        description: 'Additional CC email address(es), comma-separated'
+                                    }
                                 },
-                                body: {
-                                    type: 'string',
-                                    description: 'Reply body content (plain text or HTML when isHtml is true)'
+                                required: ['uid', 'body']
+                            }
+                        },
+                        {
+                            name: 'send_email',
+                            description: 'Send a new email via Yahoo SMTP.',
+                            inputSchema: {
+                                type: 'object',
+                                properties: {
+                                    to: {
+                                        type: 'string',
+                                        description: 'Recipient email address(es), comma-separated'
+                                    },
+                                    subject: {
+                                        type: 'string',
+                                        description: 'Email subject'
+                                    },
+                                    body: {
+                                        type: 'string',
+                                        description: 'Email body content (plain text or HTML when isHtml is true)'
+                                    },
+                                    isHtml: {
+                                        type: 'boolean',
+                                        description: 'Whether body is HTML (default: false)',
+                                        default: false
+                                    },
+                                    cc: {
+                                        type: 'string',
+                                        description: 'CC email address(es), comma-separated'
+                                    },
+                                    bcc: {
+                                        type: 'string',
+                                        description: 'BCC email address(es), comma-separated'
+                                    }
                                 },
-                                folder: {
-                                    type: 'string',
-                                    description: 'Folder containing the original email (default: INBOX)',
-                                    default: 'INBOX'
-                                },
-                                isHtml: {
-                                    type: 'boolean',
-                                    description: 'Whether body is HTML (default: false)',
-                                    default: false
-                                },
-                                replyAll: {
-                                    type: 'boolean',
-                                    description: 'Reply to all original recipients (default: false)',
-                                    default: false
-                                },
-                                cc: {
-                                    type: 'string',
-                                    description: 'Additional CC email address(es), comma-separated'
-                                }
-                            },
-                            required: ['uid', 'body']
+                                required: ['to', 'subject', 'body']
+                            }
                         }
-                    },
-                    {
-                        name: 'send_email',
-                        description: 'Send a new email via Yahoo SMTP.',
-                        inputSchema: {
-                            type: 'object',
-                            properties: {
-                                to: {
-                                    type: 'string',
-                                    description: 'Recipient email address(es), comma-separated'
-                                },
-                                subject: {
-                                    type: 'string',
-                                    description: 'Email subject'
-                                },
-                                body: {
-                                    type: 'string',
-                                    description: 'Email body content (plain text or HTML when isHtml is true)'
-                                },
-                                isHtml: {
-                                    type: 'boolean',
-                                    description: 'Whether body is HTML (default: false)',
-                                    default: false
-                                },
-                                cc: {
-                                    type: 'string',
-                                    description: 'CC email address(es), comma-separated'
-                                },
-                                bcc: {
-                                    type: 'string',
-                                    description: 'BCC email address(es), comma-separated'
-                                }
-                            },
-                            required: ['to', 'subject', 'body']
-                        }
-                    }
+                    ] : [])
                 ]
             };
         });
@@ -891,18 +1037,21 @@ class YahooMailMCPServer {
                         return await this.listEmails(args?.count || 10, args?.folder || 'INBOX', args?.offset || 0);
 
                     case 'read_email':
-                        return await this.readEmail(args.uids, args.folder);
+                        return await this.readEmail(args.uids, args.folder, { maxBodyChars: args?.maxBodyChars });
 
                     case 'get_attachment':
                         return await this.getAttachment(args, context);
 
                     case 'search_emails':
                         return await this.searchEmails(args?.query || '', {
+                            body: args?.body || null,
                             count: args?.count || 10,
+                            offset: args?.offset || 0,
                             dateFrom: args?.dateFrom || null,
                             dateTo: args?.dateTo || null,
                             sender: args?.sender || null,
                             unreadOnly: args?.unreadOnly || false,
+                            flaggedOnly: args?.flaggedOnly || false,
                             folder: args?.folder || 'INBOX'
                         });
 
@@ -930,13 +1079,22 @@ class YahooMailMCPServer {
                     case 'list_folders':
                         return await this.listFolders();
 
+                    case 'create_folder':
+                        return await this.createFolder(args?.folderName);
+
                     case 'create_draft':
                         return await this.createDraft(args);
 
                     case 'reply_email':
+                        if (process.env.ENABLE_SMTP_TOOLS !== 'true') {
+                            throw new Error('reply_email is disabled (set ENABLE_SMTP_TOOLS=true to enable SMTP sending, or use create_draft)');
+                        }
                         return await this.replyEmail(args);
 
                     case 'send_email':
+                        if (process.env.ENABLE_SMTP_TOOLS !== 'true') {
+                            throw new Error('send_email is disabled (set ENABLE_SMTP_TOOLS=true to enable SMTP sending, or use create_draft)');
+                        }
                         return await this.sendEmail(args);
 
                     default:
@@ -1081,9 +1239,8 @@ class YahooMailMCPServer {
                                 emails: [],
                                 totalCount: 0,
                                 offset: 0,
-                                limit: count,
-                                folder: folder
-                            }, null, 2)
+                                folder
+                            })
                         }]
                     });
                     return;
@@ -1102,11 +1259,10 @@ class YahooMailMCPServer {
                             text: JSON.stringify({
                                 emails: [],
                                 totalCount: total,
-                                offset: offset,
-                                limit: count,
-                                folder: folder,
+                                offset,
+                                folder,
                                 message: 'Offset exceeds available messages'
-                            }, null, 2)
+                            })
                         }]
                     });
                     return;
@@ -1140,8 +1296,8 @@ class YahooMailMCPServer {
                         const parsed = Imap.parseHeader(header);
 
                         emails.push({
+                            _seqno: seqno,
                             uid: attrs?.uid,
-                            sequenceNumber: seqno,
                             from: parsed.from?.[0] || 'Unknown',
                             subject: parsed.subject?.[0] || 'No Subject',
                             date: parsed.date?.[0] || 'Unknown Date',
@@ -1160,19 +1316,19 @@ class YahooMailMCPServer {
                 fetch.once('end', () => {
                     imap.end();
 
-                    // Sort by sequence number (newest first)
-                    emails.sort((a, b) => b.sequenceNumber - a.sequenceNumber);
+                    // Sort by sequence number (newest first) and omit internal _seqno to save tokens
+                    emails.sort((a, b) => b._seqno - a._seqno);
+                    const compactEmails = emails.map(({ _seqno, ...item }) => item);
 
                     resolve({
                         content: [{
                             type: 'text',
                             text: JSON.stringify({
-                                emails: emails,
+                                emails: compactEmails,
                                 totalCount: total,
-                                offset: offset,
-                                limit: count,
-                                folder: folder
-                            }, null, 2)
+                                offset,
+                                folder
+                            })
                         }]
                     });
                 });
@@ -1183,29 +1339,32 @@ class YahooMailMCPServer {
     /**
      * Read specific emails by UIDs (supports batch reading)
      */
-    async readEmail(uids, folder = 'INBOX') {
+    async readEmail(uids, folder = 'INBOX', options = {}) {
         // Support both single number and array for backward compatibility
         if (!Array.isArray(uids)) {
             uids = [uids];
         }
 
-        return this.readEmails(uids, folder);
+        return this.readEmails(uids, folder, options);
     }
 
     /**
-     * Search emails with advanced filters
+     * Search emails with advanced filters (subject/sender, body text, dates, unread/flagged, pagination)
      */
     async searchEmails(query, options = {}) {
         const {
+            body = null,
             count = 10,
+            offset = 0,
             dateFrom = null,
             dateTo = null,
             sender = null,
             unreadOnly = false,
+            flaggedOnly = false,
             folder = 'INBOX'
         } = options;
 
-        // Validate query parameter (allow empty for date-only searches)
+        // Validate query parameter (allow empty for date/body/flag-only searches)
         if (query === undefined || query === null) {
             return {
                 content: [{
@@ -1216,11 +1375,20 @@ class YahooMailMCPServer {
         }
 
         // Validate count parameter
-        if (count < 1) {
+        if (count < 1 || count > 50) {
             return {
                 content: [{
                     type: 'text',
-                    text: 'Error: count must be at least 1'
+                    text: 'Error: count must be between 1 and 50'
+                }]
+            };
+        }
+
+        if (offset < 0) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: 'Error: offset must be non-negative'
                 }]
             };
         }
@@ -1228,7 +1396,7 @@ class YahooMailMCPServer {
         const imap = await this.createImapConnection();
 
         return new Promise((resolve, reject) => {
-            imap.openBox(folder, true, (err, box) => {
+            imap.openBox(folder, true, (err) => {
                 if (err) {
                     imap.end();
                     reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
@@ -1245,6 +1413,11 @@ class YahooMailMCPServer {
                         ['HEADER', 'SUBJECT', query],
                         ['HEADER', 'FROM', query]
                     ]);
+                }
+
+                // Full-text / body search
+                if (body && body.trim().length > 0) {
+                    criteria.push(['TEXT', body.trim()]);
                 }
 
                 // Sender filter
@@ -1279,9 +1452,12 @@ class YahooMailMCPServer {
                     }
                 }
 
-                // Unread only filter
+                // Unread / flagged filters
                 if (unreadOnly) {
                     criteria.push('UNSEEN');
+                }
+                if (flaggedOnly) {
+                    criteria.push('FLAGGED');
                 }
 
                 // If no criteria, search all
@@ -1305,17 +1481,35 @@ class YahooMailMCPServer {
                                 text: JSON.stringify({
                                     emails: [],
                                     totalMatches: 0,
-                                    query: query,
-                                    filters: options,
-                                    folder: folder
-                                }, null, 2)
+                                    offset,
+                                    folder
+                                })
                             }]
                         });
                         return;
                     }
 
-                    // Get the most recent results (UIDs are already sorted)
-                    const limitedResults = results.slice(-count);
+                    // Paginate from newest first (UIDs are ascending)
+                    const endIdx = Math.max(0, results.length - offset);
+                    const startIdx = Math.max(0, endIdx - count);
+                    const limitedResults = results.slice(startIdx, endIdx);
+
+                    if (limitedResults.length === 0) {
+                        imap.end();
+                        resolve({
+                            content: [{
+                                type: 'text',
+                                text: JSON.stringify({
+                                    emails: [],
+                                    totalMatches: results.length,
+                                    offset,
+                                    folder,
+                                    message: 'Offset exceeds available matches'
+                                })
+                            }]
+                        });
+                        return;
+                    }
 
                     // Fetch details for these UIDs including RFC822.SIZE
                     const fetch = imap.fetch(limitedResults, {
@@ -1326,7 +1520,7 @@ class YahooMailMCPServer {
 
                     const emails = [];
 
-                    fetch.on('message', (msg, seqno) => {
+                    fetch.on('message', (msg) => {
                         const headerChunks = [];
                         let attrs = null;
 
@@ -1345,7 +1539,6 @@ class YahooMailMCPServer {
                             const parsed = Imap.parseHeader(header);
                             emails.push({
                                 uid: attrs?.uid,
-                                sequenceNumber: seqno,
                                 from: parsed.from?.[0] || 'Unknown',
                                 subject: parsed.subject?.[0] || 'No Subject',
                                 date: parsed.date?.[0] || 'Unknown Date',
@@ -1364,20 +1557,18 @@ class YahooMailMCPServer {
                     fetch.once('end', () => {
                         imap.end();
 
-                        // Sort by UID (newest first typically)
+                        // Sort by UID (newest first)
                         emails.sort((a, b) => b.uid - a.uid);
 
                         resolve({
                             content: [{
                                 type: 'text',
                                 text: JSON.stringify({
-                                    emails: emails,
+                                    emails,
                                     totalMatches: results.length,
-                                    returned: emails.length,
-                                    query: query,
-                                    filters: options,
-                                    folder: folder
-                                }, null, 2)
+                                    offset,
+                                    folder
+                                })
                             }]
                         });
                     });
@@ -1387,32 +1578,9 @@ class YahooMailMCPServer {
     }
 
     /**
-     * Validate sequence numbers array for all email operations
-     * @returns {string|null} Error message if invalid, null if valid
-     */
-    validateSequenceNumbers(sequenceNumbers) {
-        if (!sequenceNumbers) {
-            return 'sequenceNumbers is required';
-        }
-
-        if (!Array.isArray(sequenceNumbers)) {
-            return 'sequenceNumbers must be an array';
-        }
-
-        if (sequenceNumbers.length === 0) {
-            return 'sequenceNumbers cannot be empty';
-        }
-
-        const invalidValues = sequenceNumbers.filter(n => n === undefined || n === null || typeof n !== 'number');
-        if (invalidValues.length > 0) {
-            return 'sequenceNumbers contains invalid values (must be numbers)';
-        }
-
-        return null;
-    }
-
-    /**
-     * Helper method for batch email modification operations using UIDs
+     * Helper method for batch email modification operations using UIDs.
+     * Issues a single batched IMAP command for all UIDs first, falling back to per-UID execution
+     * only if the batch command fails (so partial failures are still reported accurately).
      */
     async modifyEmails(uids, operation, operationName, folder = 'INBOX') {
         // Validate input
@@ -1429,72 +1597,88 @@ class YahooMailMCPServer {
         const imap = await this.createImapConnection();
 
         return new Promise((resolve, reject) => {
-            imap.openBox(folder, false, (err, box) => {  // false = read-write mode
+            imap.openBox(folder, false, (err) => {  // false = read-write mode
                 if (err) {
                     imap.end();
                     reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
                     return;
                 }
 
-                const successfulUIDs = [];
-                const failedUIDs = [];
-                let processedCount = 0;
-
-                // Process each UID individually to ensure all are processed
-                const processNextUID = () => {
-                    if (processedCount >= uids.length) {
-                        // All UIDs processed
+                // Fast path: execute all UIDs in a single IMAP round-trip
+                const batchSource = uids.join(',');
+                operation(imap, batchSource, (batchErr) => {
+                    if (!batchErr) {
                         imap.end();
-
-                        if (failedUIDs.length === uids.length) {
-                            // All failed
-                            reject(new Error(`Failed to ${operationName} ${failedUIDs.length} email(s). UIDs may not exist: ${failedUIDs.join(', ')}`));
-                        } else if (successfulUIDs.length > 0) {
-                            // At least some succeeded
-                            const message = failedUIDs.length > 0
-                                ? `Successfully ${operationName} ${successfulUIDs.length} of ${uids.length} email(s). ` +
-                                  `Successful: ${successfulUIDs.join(', ')}. Failed: ${failedUIDs.join(', ')}`
-                                : `Successfully ${operationName} ${successfulUIDs.length} email(s) with UIDs: ${successfulUIDs.join(', ')}`;
-
-                            resolve({
-                                content: [{
-                                    type: 'text',
-                                    text: message
-                                }]
-                            });
-                        } else {
-                            reject(new Error(`Failed to ${operationName} any emails`));
-                        }
+                        resolve({
+                            content: [{
+                                type: 'text',
+                                text: `Successfully ${operationName} ${uids.length} email(s) with UIDs: ${uids.join(', ')}`
+                            }]
+                        });
                         return;
                     }
 
-                    const uid = uids[processedCount];
-                    processedCount++;
+                    // If only 1 UID was requested, no need for fallback
+                    if (uids.length === 1) {
+                        imap.end();
+                        reject(new Error(`Failed to ${operationName} 1 email(s). UIDs may not exist: ${uids[0]}`));
+                        return;
+                    }
 
-                    // Execute the UID-based operation for this single UID
-                    operation(imap, uid.toString(), (err) => {
-                        if (err) {
-                            console.error(`[UID ${uid}] Failed to ${operationName}:`, err.message);
-                            failedUIDs.push(uid);
-                        } else {
-                            successfulUIDs.push(uid);
+                    // Fallback: process each UID individually to report partial success/failure
+                    const successfulUIDs = [];
+                    const failedUIDs = [];
+                    let processedCount = 0;
+
+                    const processNextUID = () => {
+                        if (processedCount >= uids.length) {
+                            imap.end();
+
+                            if (failedUIDs.length === uids.length) {
+                                reject(new Error(`Failed to ${operationName} ${failedUIDs.length} email(s). UIDs may not exist: ${failedUIDs.join(', ')}`));
+                            } else if (successfulUIDs.length > 0) {
+                                const message = failedUIDs.length > 0
+                                    ? `Successfully ${operationName} ${successfulUIDs.length} of ${uids.length} email(s). ` +
+                                      `Successful: ${successfulUIDs.join(', ')}. Failed: ${failedUIDs.join(', ')}`
+                                    : `Successfully ${operationName} ${successfulUIDs.length} email(s) with UIDs: ${successfulUIDs.join(', ')}`;
+
+                                resolve({
+                                    content: [{
+                                        type: 'text',
+                                        text: message
+                                    }]
+                                });
+                            } else {
+                                reject(new Error(`Failed to ${operationName} any emails`));
+                            }
+                            return;
                         }
 
-                        // Continue to next UID (don't stop on errors)
-                        processNextUID();
-                    });
-                };
+                        const uid = uids[processedCount];
+                        processedCount++;
 
-                // Start processing
-                processNextUID();
+                        operation(imap, uid.toString(), (singleErr) => {
+                            if (singleErr) {
+                                console.error(`[UID ${uid}] Failed to ${operationName}:`, singleErr.message);
+                                failedUIDs.push(uid);
+                            } else {
+                                successfulUIDs.push(uid);
+                            }
+                            processNextUID();
+                        });
+                    };
+
+                    processNextUID();
+                });
             });
         });
     }
 
     /**
      * Helper method for reading multiple emails using UIDs.
-     * Collects raw binary Buffers, awaits all async simpleParser promises before resolving,
-     * includes attachment metadata, and never silently returns empty output.
+     * Uses BODYSTRUCTURE to selectively fetch only headers + text/HTML parts for emails with large
+     * attachments (avoiding pulling multi-MB attachments into RAM), and falls back to full RFC822
+     * parsing via simpleParser for smaller emails or nested message/rfc822 parts.
      */
     async readEmails(uids, folder = 'INBOX', options = {}) {
         // Validate input
@@ -1508,161 +1692,313 @@ class YahooMailMCPServer {
             };
         }
 
-        const maxBodyChars = options.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS;
+        const requestedMax = options.maxBodyChars;
+        const maxBodyChars = Number.isFinite(requestedMax) && requestedMax > 0
+            ? Math.min(requestedMax, MAX_BODY_CHARS_CAP)
+            : DEFAULT_MAX_BODY_CHARS;
+
         const imap = await this.createImapConnection();
 
-        return new Promise((resolve, reject) => {
-            imap.openBox(folder, true, (err) => {  // true = read-only mode
-                if (err) {
-                    imap.end();
-                    reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
-                    return;
-                }
+        try {
+            await new Promise((resolve, reject) => {
+                imap.openBox(folder, true, (err) => {
+                    if (err) reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
+                    else resolve();
+                });
+            });
 
-                const source = uids.join(',');
-
-                // CRITICAL: Use imap.fetch() (NOT imap.seq.fetch) for UID-based fetch, with size: true
-                const fetch = imap.fetch(source, {
-                    bodies: '',
+            // Phase 1: Lightweight BODYSTRUCTURE + size inspection
+            const metaEntries = await new Promise((resolve, reject) => {
+                const entries = [];
+                const fetch = imap.fetch(uids.join(','), {
                     struct: true,
                     size: true
                 });
 
-                const emails = [];
-                const parseErrors = [];
-                const foundUIDs = new Set();
-                const messagePromises = [];
-
                 fetch.on('message', (msg, seqno) => {
-                    const chunks = [];
                     let attrs = null;
-                    let bodyStreamEnded = Promise.resolve();
-
-                    msg.on('body', (stream) => {
-                        bodyStreamEnded = new Promise((resStream, rejStream) => {
-                            stream.on('data', (chunk) => {
-                                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-                            });
-                            stream.once('end', resStream);
-                            stream.once('error', rejStream);
-                        });
-                    });
-
                     msg.once('attributes', (attributes) => {
                         attrs = attributes;
-                        if (attributes && attributes.uid !== undefined) {
-                            foundUIDs.add(attributes.uid);
-                        }
                     });
+                    msg.once('end', () => {
+                        entries.push({
+                            uid: attrs?.uid ?? seqno,
+                            seqno,
+                            attrs,
+                            info: inspectBodyStructure(attrs?.struct)
+                        });
+                    });
+                });
 
-                    const msgPromise = new Promise((resolveMsg) => {
-                        msg.once('end', async () => {
-                            const uidLabel = attrs?.uid ?? `seq#${seqno}`;
+                fetch.once('error', (fetchErr) => {
+                    reject(new Error(`IMAP fetch failed for UID(s) ${uids.join(', ')} in folder "${folder}": ${fetchErr.message}`));
+                });
+
+                fetch.once('end', () => resolve(entries));
+            });
+
+            const foundUIDs = new Set(metaEntries.map(e => e.uid));
+            const emails = [];
+            const parseErrors = [];
+
+            const selectiveItems = [];
+            const fullUids = [];
+
+            for (const entry of metaEntries) {
+                const { info } = entry;
+                if (
+                    info.totalAttachmentBytes >= LARGE_ATTACHMENT_THRESHOLD_BYTES &&
+                    !info.hasNestedRfc822 &&
+                    info.textParts.length > 0
+                ) {
+                    selectiveItems.push(entry);
+                } else {
+                    fullUids.push(entry.uid);
+                }
+            }
+
+            // Phase 2a: Selective header + text/HTML part fetch for emails with large attachments
+            for (const item of selectiveItems) {
+                try {
+                    const partIds = item.info.textParts.map(p => p.partId);
+                    const bodiesToFetch = ['HEADER', ...partIds];
+
+                    const partBuffers = await new Promise((resolve, reject) => {
+                        const buffers = new Map();
+                        const streamPromises = [];
+                        const fetch = imap.fetch([item.uid], {
+                            bodies: bodiesToFetch,
+                            size: true
+                        });
+
+                        fetch.on('message', (msg) => {
+                            msg.on('body', (stream, info) => {
+                                const key = String(info?.which || '');
+                                const chunks = [];
+                                const p = new Promise((resS, rejS) => {
+                                    stream.on('data', (chunk) => {
+                                        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                                    });
+                                    stream.once('end', () => {
+                                        buffers.set(key, Buffer.concat(chunks));
+                                        resS();
+                                    });
+                                    stream.once('error', rejS);
+                                });
+                                streamPromises.push(p);
+                            });
+                        });
+
+                        fetch.once('error', reject);
+                        fetch.once('end', async () => {
                             try {
-                                await bodyStreamEnded;
-                                const rawBuffer = Buffer.concat(chunks);
-
-                                if (DEBUG_IMAP) {
-                                    console.error(`[IMAP DEBUG] UID ${uidLabel} (Seq #${seqno}) rawBytes=${rawBuffer.length} size=${attrs?.size ?? 'unknown'} flags=${JSON.stringify(attrs?.flags || [])}`);
-                                    console.error(`[IMAP DEBUG] UID ${uidLabel} BODYSTRUCTURE:`, JSON.stringify(attrs?.struct || null));
-                                }
-
-                                const parsed = await parseEmailContent(rawBuffer, {
-                                    struct: attrs?.struct || null,
-                                    maxBodyChars
-                                });
-
-                                emails.push({
-                                    uid: attrs?.uid ?? seqno,
-                                    sequenceNumber: seqno,
-                                    from: parsed.from,
-                                    to: parsed.to,
-                                    subject: parsed.subject,
-                                    date: parsed.date,
-                                    size: attrs?.size || rawBuffer.length,
-                                    flags: attrs?.flags || [],
-                                    hasAttachments: parsed.hasAttachments || this.hasAttachments(attrs?.struct),
-                                    attachments: parsed.attachments.map(({ content, ...meta }) => meta),
-                                    content: parsed.content,
-                                    truncated: parsed.truncated
-                                });
-                            } catch (parseErr) {
-                                console.error(`[readEmails] Error parsing UID ${uidLabel} in "${folder}":`, parseErr);
-                                console.error(`[readEmails] UID ${uidLabel} attrs:`, JSON.stringify({
-                                    uid: attrs?.uid,
-                                    size: attrs?.size,
-                                    flags: attrs?.flags,
-                                    struct: attrs?.struct
-                                }));
-                                parseErrors.push({
-                                    uid: uidLabel,
-                                    reason: parseErr?.message || String(parseErr)
-                                });
-                            } finally {
-                                resolveMsg();
+                                await Promise.all(streamPromises);
+                                resolve(buffers);
+                            } catch (e) {
+                                reject(e);
                             }
                         });
                     });
 
-                    messagePromises.push(msgPromise);
-                });
+                    const headerBuf = partBuffers.get('HEADER') || Buffer.alloc(0);
+                    const parsedHeaders = Imap.parseHeader(headerBuf.toString('utf8'));
 
-                fetch.once('error', (fetchErr) => {
-                    imap.end();
-                    reject(new Error(`IMAP fetch failed for UID(s) ${uids.join(', ')} in folder "${folder}": ${fetchErr.message}`));
-                });
+                    const plainParts = [];
+                    const htmlParts = [];
+                    for (const tp of item.info.textParts) {
+                        const buf = partBuffers.get(tp.partId);
+                        if (!buf || buf.length === 0) continue;
+                        const decoded = decodeMimePartBuffer(buf, tp.encoding, tp.charset).trim();
+                        if (!decoded) continue;
+                        if (tp.subtype === 'plain') plainParts.push(decoded);
+                        else if (tp.subtype === 'html') htmlParts.push(decoded);
+                    }
 
-                fetch.once('end', async () => {
-                    try {
-                        // CRITICAL: Wait for all async simpleParser promises to settle before finalizing
+                    let bodyText = '';
+                    if (plainParts.length > 0) {
+                        bodyText = plainParts.join('\n\n').trim();
+                    } else if (htmlParts.length > 0) {
+                        bodyText = htmlToText(htmlParts.join('\n\n'));
+                    }
+                    if (!bodyText) {
+                        bodyText = 'No content available';
+                    }
+
+                    let truncated = false;
+                    const originalLength = bodyText.length;
+                    if (Number.isFinite(maxBodyChars) && maxBodyChars > 0 && bodyText.length > maxBodyChars) {
+                        truncated = true;
+                        bodyText = `${bodyText.slice(0, maxBodyChars)}\n\n[Truncated: showing ${maxBodyChars.toLocaleString('en-US')} of ${originalLength.toLocaleString('en-US')} characters. Full body exceeded the ${maxBodyChars.toLocaleString('en-US')}-character limit.]`;
+                    }
+
+                    emails.push({
+                        uid: item.uid,
+                        sequenceNumber: item.seqno,
+                        from: parsedHeaders.from?.[0] || 'Unknown',
+                        to: parsedHeaders.to?.[0] || 'Unknown',
+                        subject: parsedHeaders.subject?.[0] || 'No Subject',
+                        date: parsedHeaders.date?.[0] || 'Unknown Date',
+                        size: item.attrs?.size || 0,
+                        flags: item.attrs?.flags || [],
+                        hasAttachments: item.info.attachments.length > 0,
+                        attachments: item.info.attachments.map(a => ({
+                            partId: a.partId,
+                            filename: a.filename,
+                            contentType: a.contentType,
+                            size: a.size,
+                            contentDisposition: a.disposition || 'attachment',
+                            contentId: null
+                        })),
+                        content: bodyText,
+                        truncated
+                    });
+                } catch (selErr) {
+                    console.error(`[readEmails] Selective fetch error on UID ${item.uid}:`, selErr);
+                    parseErrors.push({
+                        uid: item.uid,
+                        reason: selErr?.message || String(selErr)
+                    });
+                }
+            }
+
+            // Phase 2b: Full RFC822 fetch + simpleParser for smaller emails / nested message/rfc822
+            if (fullUids.length > 0) {
+                await new Promise((resolve, reject) => {
+                    const fetch = imap.fetch(fullUids.join(','), {
+                        bodies: '',
+                        struct: true,
+                        size: true
+                    });
+
+                    const messagePromises = [];
+
+                    fetch.on('message', (msg, seqno) => {
+                        const chunks = [];
+                        let attrs = null;
+                        let bodyStreamEnded = Promise.resolve();
+
+                        msg.on('body', (stream) => {
+                            bodyStreamEnded = new Promise((resStream, rejStream) => {
+                                stream.on('data', (chunk) => {
+                                    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                                });
+                                stream.once('end', resStream);
+                                stream.once('error', rejStream);
+                            });
+                        });
+
+                        msg.once('attributes', (attributes) => {
+                            attrs = attributes;
+                            if (attributes && attributes.uid !== undefined) {
+                                foundUIDs.add(attributes.uid);
+                            }
+                        });
+
+                        const msgPromise = new Promise((resolveMsg) => {
+                            msg.once('end', async () => {
+                                const uidLabel = attrs?.uid ?? `seq#${seqno}`;
+                                try {
+                                    await bodyStreamEnded;
+                                    const rawBuffer = Buffer.concat(chunks);
+
+                                    if (DEBUG_IMAP) {
+                                        console.error(`[IMAP DEBUG] UID ${uidLabel} (Seq #${seqno}) rawBytes=${rawBuffer.length} size=${attrs?.size ?? 'unknown'} flags=${JSON.stringify(attrs?.flags || [])}`);
+                                        console.error(`[IMAP DEBUG] UID ${uidLabel} BODYSTRUCTURE:`, JSON.stringify(attrs?.struct || null));
+                                    }
+
+                                    const parsed = await parseEmailContent(rawBuffer, {
+                                        struct: attrs?.struct || null,
+                                        maxBodyChars
+                                    });
+
+                                    emails.push({
+                                        uid: attrs?.uid ?? seqno,
+                                        sequenceNumber: seqno,
+                                        from: parsed.from,
+                                        to: parsed.to,
+                                        subject: parsed.subject,
+                                        date: parsed.date,
+                                        size: attrs?.size || rawBuffer.length,
+                                        flags: attrs?.flags || [],
+                                        hasAttachments: parsed.hasAttachments || this.hasAttachments(attrs?.struct),
+                                        attachments: parsed.attachments.map(({ content, ...meta }) => meta),
+                                        content: parsed.content,
+                                        truncated: parsed.truncated
+                                    });
+                                } catch (parseErr) {
+                                    console.error(`[readEmails] Error parsing UID ${uidLabel} in "${folder}":`, parseErr);
+                                    console.error(`[readEmails] UID ${uidLabel} attrs:`, JSON.stringify({
+                                        uid: attrs?.uid,
+                                        size: attrs?.size,
+                                        flags: attrs?.flags,
+                                        struct: attrs?.struct
+                                    }));
+                                    parseErrors.push({
+                                        uid: uidLabel,
+                                        reason: parseErr?.message || String(parseErr)
+                                    });
+                                } finally {
+                                    resolveMsg();
+                                }
+                            });
+                        });
+
+                        messagePromises.push(msgPromise);
+                    });
+
+                    fetch.once('error', (fetchErr) => {
+                        reject(new Error(`IMAP fetch failed for UID(s) ${fullUids.join(', ')} in folder "${folder}": ${fetchErr.message}`));
+                    });
+
+                    fetch.once('end', async () => {
                         await Promise.all(messagePromises);
-                    } finally {
-                        imap.end();
-                    }
-
-                    const missingUIDs = uids.filter(uid => !foundUIDs.has(uid));
-
-                    if (emails.length === 0) {
-                        const details = [];
-                        if (missingUIDs.length > 0) {
-                            details.push(`UID(s) not found in "${folder}": ${missingUIDs.join(', ')} (may have been deleted or moved)`);
-                        }
-                        if (parseErrors.length > 0) {
-                            details.push(parseErrors.map(e => `UID ${e.uid}: ${e.reason}`).join('; '));
-                        }
-                        if (details.length === 0) {
-                            details.push(`IMAP returned no message content for UID(s) ${uids.join(', ')} in "${folder}"`);
-                        }
-                        reject(new Error(`Failed to read email(s): ${details.join(' | ')}`));
-                        return;
-                    }
-
-                    // Sort by UID for consistent output
-                    emails.sort((a, b) => a.uid - b.uid);
-
-                    const sections = emails.map(email => formatEmailOutput(email));
-
-                    if (parseErrors.length > 0) {
-                        for (const errItem of parseErrors) {
-                            sections.push(`Error reading Email UID ${errItem.uid} in "${folder}": ${errItem.reason}`);
-                        }
-                    }
-
-                    if (missingUIDs.length > 0) {
-                        sections.push(`Error: UID(s) not found in "${folder}": ${missingUIDs.join(', ')} (may have been deleted or moved).`);
-                    }
-
-                    const emailContent = sections.join('\n\n' + '='.repeat(80) + '\n\n');
-
-                    resolve({
-                        content: [{
-                            type: 'text',
-                            text: emailContent
-                        }]
+                        resolve();
                     });
                 });
-            });
-        });
+            }
+
+            const missingUIDs = uids.filter(uid => !foundUIDs.has(uid));
+
+            if (emails.length === 0) {
+                const details = [];
+                if (missingUIDs.length > 0) {
+                    details.push(`UID(s) not found in "${folder}": ${missingUIDs.join(', ')} (may have been deleted or moved)`);
+                }
+                if (parseErrors.length > 0) {
+                    details.push(parseErrors.map(e => `UID ${e.uid}: ${e.reason}`).join('; '));
+                }
+                if (details.length === 0) {
+                    details.push(`IMAP returned no message content for UID(s) ${uids.join(', ')} in "${folder}"`);
+                }
+                throw new Error(`Failed to read email(s): ${details.join(' | ')}`);
+            }
+
+            // Sort by UID for consistent output
+            emails.sort((a, b) => a.uid - b.uid);
+
+            const sections = emails.map(email => formatEmailOutput(email));
+
+            if (parseErrors.length > 0) {
+                for (const errItem of parseErrors) {
+                    sections.push(`Error reading Email UID ${errItem.uid} in "${folder}": ${errItem.reason}`);
+                }
+            }
+
+            if (missingUIDs.length > 0) {
+                sections.push(`Error: UID(s) not found in "${folder}": ${missingUIDs.join(', ')} (may have been deleted or moved).`);
+            }
+
+            const emailContent = sections.join('\n\n' + '='.repeat(80) + '\n\n');
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: emailContent
+                }]
+            };
+        } finally {
+            imap.end();
+        }
     }
 
     /**
@@ -2292,9 +2628,39 @@ class YahooMailMCPServer {
                     content: [{
                         type: 'text',
                         text: JSON.stringify({
-                            folders: folders,
+                            folders,
                             count: folders.length
-                        }, null, 2)
+                        })
+                    }]
+                });
+            });
+        });
+    }
+
+    /**
+     * Create a new IMAP folder/mailbox
+     */
+    async createFolder(folderName) {
+        if (!folderName || typeof folderName !== 'string' || !folderName.trim()) {
+            throw new Error('folderName is required');
+        }
+        const trimmed = folderName.trim();
+        const imap = await this.createImapConnection();
+
+        return new Promise((resolve, reject) => {
+            imap.addBox(trimmed, (err) => {
+                imap.end();
+                if (err) {
+                    reject(new Error(`Failed to create folder "${trimmed}": ${err.message}`));
+                    return;
+                }
+                resolve({
+                    content: [{
+                        type: 'text',
+                        text: JSON.stringify({
+                            status: 'folder_created',
+                            folder: trimmed
+                        })
                     }]
                 });
             });
@@ -2320,7 +2686,8 @@ class YahooMailMCPServer {
     }
 
     /**
-     * Fetch threading headers and recipient context for replying to an email by UID
+     * Fetch threading headers and recipient context for replying to an email by UID.
+     * Fetches headers only (avoids downloading multi-MB attachments just to build a reply).
      */
     async getReplyContext(uid, folder = 'INBOX') {
         const imap = await this.createImapConnection();
@@ -2333,8 +2700,11 @@ class YahooMailMCPServer {
                     return;
                 }
 
-                const fetch = imap.fetch([uid], { bodies: '' });
+                const fetch = imap.fetch([uid], {
+                    bodies: 'HEADER.FIELDS (FROM TO CC REPLY-TO SUBJECT MESSAGE-ID REFERENCES)'
+                });
                 let found = false;
+                let messagePromise = null;
 
                 fetch.on('message', (msg) => {
                     found = true;
@@ -2349,55 +2719,56 @@ class YahooMailMCPServer {
                             stream.once('error', rejStream);
                         });
                     });
-                    msg.once('end', async () => {
-                        try {
-                            await bodyStreamEnded;
-                            const rawBuffer = Buffer.concat(chunks);
-                            const parsed = await simpleParser(rawBuffer);
-                            imap.end();
 
-                            const selfEmail = (process.env.YAHOO_EMAIL || '').toLowerCase();
-                            const extractAddrs = (addrObj) => {
-                                if (!addrObj || !addrObj.value) return [];
-                                return addrObj.value
-                                    .map(v => v.address)
-                                    .filter(Boolean);
-                            };
+                    messagePromise = new Promise((resolveMsg, rejectMsg) => {
+                        msg.once('end', async () => {
+                            try {
+                                await bodyStreamEnded;
+                                const rawHeaderBuf = Buffer.concat(chunks);
+                                const parsed = await simpleParser(rawHeaderBuf);
 
-                            const replyToAddrs = extractAddrs(parsed.replyTo);
-                            const fromAddrs = extractAddrs(parsed.from);
-                            const primaryTo = replyToAddrs.length > 0 ? replyToAddrs : fromAddrs;
+                                const selfEmail = (process.env.YAHOO_EMAIL || '').toLowerCase();
+                                const extractAddrs = (addrObj) => {
+                                    if (!addrObj || !addrObj.value) return [];
+                                    return addrObj.value
+                                        .map(v => v.address)
+                                        .filter(Boolean);
+                                };
 
-                            const allTo = extractAddrs(parsed.to).filter(a => a.toLowerCase() !== selfEmail);
-                            const allCc = extractAddrs(parsed.cc).filter(a => a.toLowerCase() !== selfEmail);
+                                const replyToAddrs = extractAddrs(parsed.replyTo);
+                                const fromAddrs = extractAddrs(parsed.from);
+                                const primaryTo = replyToAddrs.length > 0 ? replyToAddrs : fromAddrs;
 
-                            const origSubject = parsed.subject || '';
-                            const replySubject = /^re:/i.test(origSubject.trim())
-                                ? origSubject
-                                : `Re: ${origSubject}`;
+                                const allTo = extractAddrs(parsed.to).filter(a => a.toLowerCase() !== selfEmail);
+                                const allCc = extractAddrs(parsed.cc).filter(a => a.toLowerCase() !== selfEmail);
 
-                            const refs = [];
-                            if (Array.isArray(parsed.references)) {
-                                refs.push(...parsed.references);
-                            } else if (typeof parsed.references === 'string' && parsed.references.trim()) {
-                                refs.push(parsed.references.trim());
+                                const origSubject = parsed.subject || '';
+                                const replySubject = /^re:/i.test(origSubject.trim())
+                                    ? origSubject
+                                    : `Re: ${origSubject}`;
+
+                                const refs = [];
+                                if (Array.isArray(parsed.references)) {
+                                    refs.push(...parsed.references);
+                                } else if (typeof parsed.references === 'string' && parsed.references.trim()) {
+                                    refs.push(parsed.references.trim());
+                                }
+                                if (parsed.messageId && !refs.includes(parsed.messageId)) {
+                                    refs.push(parsed.messageId);
+                                }
+
+                                resolveMsg({
+                                    to: primaryTo.join(', '),
+                                    replyAllTo: [...new Set([...primaryTo, ...allTo])].join(', '),
+                                    replyAllCc: [...new Set(allCc)].join(', '),
+                                    subject: replySubject,
+                                    inReplyTo: parsed.messageId || undefined,
+                                    references: refs.length > 0 ? refs.join(' ') : undefined
+                                });
+                            } catch (parseErr) {
+                                rejectMsg(new Error(`Failed to parse original email UID ${uid}: ${parseErr.message}`));
                             }
-                            if (parsed.messageId && !refs.includes(parsed.messageId)) {
-                                refs.push(parsed.messageId);
-                            }
-
-                            resolve({
-                                to: primaryTo.join(', '),
-                                replyAllTo: [...new Set([...primaryTo, ...allTo])].join(', '),
-                                replyAllCc: [...new Set(allCc)].join(', '),
-                                subject: replySubject,
-                                inReplyTo: parsed.messageId || undefined,
-                                references: refs.length > 0 ? refs.join(' ') : undefined
-                            });
-                        } catch (parseErr) {
-                            imap.end();
-                            reject(new Error(`Failed to parse original email UID ${uid}: ${parseErr.message}`));
-                        }
+                        });
                     });
                 });
 
@@ -2406,10 +2777,18 @@ class YahooMailMCPServer {
                     reject(new Error(`Failed to fetch email UID ${uid}: ${fetchErr.message}`));
                 });
 
-                fetch.once('end', () => {
-                    if (!found) {
+                fetch.once('end', async () => {
+                    try {
+                        if (!found || !messagePromise) {
+                            reject(new Error(`Email with UID ${uid} not found in ${folder}`));
+                            return;
+                        }
+                        const ctx = await messagePromise;
+                        resolve(ctx);
+                    } catch (errFinal) {
+                        reject(errFinal);
+                    } finally {
                         imap.end();
-                        reject(new Error(`Email with UID ${uid} not found in ${folder}`));
                     }
                 });
             });
@@ -2479,7 +2858,7 @@ class YahooMailMCPServer {
         const imap = await this.createImapConnection();
 
         return new Promise((resolve, reject) => {
-            imap.append(rawMessage, { mailbox: 'Draft', flags: ['\Draft'] }, (err) => {
+            imap.append(rawMessage, { mailbox: 'Draft', flags: ['\\Draft'] }, (err) => {
                 imap.end();
                 if (err) {
                     reject(new Error(`Failed to save draft: ${err.message}`));
@@ -2495,7 +2874,7 @@ class YahooMailMCPServer {
                             cc: resolvedCc || null,
                             subject: mailOptions.subject,
                             inReplyTo: inReplyTo || null
-                        }, null, 2)
+                        })
                     }]
                 });
             });
@@ -2550,7 +2929,7 @@ class YahooMailMCPServer {
                     cc: mergedCc || null,
                     subject: ctx.subject,
                     inReplyTo: ctx.inReplyTo || null
-                }, null, 2)
+                })
             }]
         };
     }
@@ -2583,7 +2962,7 @@ class YahooMailMCPServer {
                     to,
                     cc: cc || null,
                     subject
-                }, null, 2)
+                })
             }]
         };
     }
@@ -2950,23 +3329,31 @@ class YahooMailMCPServer {
                 return res.status(400).send('Invalid redirect_uri');
             }
 
-            // Generate authorization code
-            const authCode = Buffer.from(`${client_id}:${Date.now()}:${Math.random()}`).toString('base64');
-
-            // Store auth code with PKCE challenge (in-memory - use Redis/DB in production)
+            // Prune expired authorization codes to prevent unbounded memory growth
             if (!this.authCodes) this.authCodes = new Map();
+            const now = Date.now();
+            for (const [existingCode, data] of this.authCodes.entries()) {
+                if (now - data.created_at > AUTH_CODE_TTL_MS) {
+                    this.authCodes.delete(existingCode);
+                }
+            }
+
+            // Generate cryptographically secure authorization code
+            const authCode = crypto.randomBytes(32).toString('base64url');
+
+            // Store auth code with PKCE challenge and 60s TTL
             this.authCodes.set(authCode, {
                 client_id,
                 redirect_uri,
                 code_challenge,
                 code_challenge_method,
                 scope,
-                created_at: Date.now()
+                created_at: now
             });
 
             console.error('[OAuth] Authorization code generated, redirecting to:', redirect_uri);
 
-            // Redirect back to Claude with authorization code
+            // Redirect back to client with authorization code
             const redirectUrl = new URL(redirect_uri);
             redirectUrl.searchParams.append('code', authCode);
             if (state) redirectUrl.searchParams.append('state', state);
@@ -3018,7 +3405,7 @@ class YahooMailMCPServer {
 
                 console.error('[OAuth] Authorization code grant - validating code');
 
-                // Validate authorization code
+                // Validate authorization code presence and 60s TTL
                 if (!this.authCodes || !this.authCodes.has(code)) {
                     console.error('[OAuth] Invalid or expired authorization code');
                     return res.status(400).json({
@@ -3028,11 +3415,18 @@ class YahooMailMCPServer {
                 }
 
                 const authData = this.authCodes.get(code);
+                if (Date.now() - authData.created_at > AUTH_CODE_TTL_MS) {
+                    this.authCodes.delete(code);
+                    console.error('[OAuth] Authorization code expired');
+                    return res.status(400).json({
+                        error: 'invalid_grant',
+                        error_description: 'Invalid or expired authorization code'
+                    });
+                }
 
                 // Validate PKCE code verifier
                 if (authData.code_challenge) {
-                    const crypto = await import('crypto');
-                    const hash = crypto.createHash('sha256').update(code_verifier).digest('base64url');
+                    const hash = crypto.createHash('sha256').update(String(code_verifier || '')).digest('base64url');
                     if (hash !== authData.code_challenge) {
                         console.error('[OAuth] PKCE validation failed');
                         return res.status(400).json({
@@ -3232,6 +3626,7 @@ class YahooMailMCPServer {
                     this.publicBaseUrl = baseUrl;
                 }
 
+                const mcpServer = this.createMcpServer({ baseUrl });
                 const transport = new SSEServerTransport('/mcp/message', res);
 
                 // Get session ID from transport
@@ -3245,9 +3640,10 @@ class YahooMailMCPServer {
                 transport.onclose = () => {
                     console.error('[SSE] Connection closed, cleaning up session:', sessionId);
                     this.transports.delete(sessionId);
+                    mcpServer.close().catch(() => {});
                 };
 
-                await this.server.connect(transport);
+                await mcpServer.connect(transport);
                 console.error('[SSE] MCP server connected to transport');
             } catch (error) {
                 console.error('[SSE] Error connecting transport:', error);
@@ -3304,7 +3700,8 @@ class YahooMailMCPServer {
                     health: '/health',
                     mcp: '/mcp',
                     sse: '/mcp/sse',
-                    message: '/mcp/message'
+                    message: '/mcp/message',
+                    attachmentsDownload: '/attachments/download'
                 },
                 tools: [
                     'list_emails',
@@ -3319,9 +3716,9 @@ class YahooMailMCPServer {
                     'unflag_emails',
                     'move_emails',
                     'list_folders',
+                    'create_folder',
                     'create_draft',
-                    'reply_email',
-                    'send_email'
+                    ...(process.env.ENABLE_SMTP_TOOLS === 'true' ? ['reply_email', 'send_email'] : [])
                 ]
             });
         });
