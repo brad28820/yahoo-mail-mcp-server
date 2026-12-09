@@ -18,9 +18,300 @@ import dotenv from 'dotenv';
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
+import { fileURLToPath } from 'url';
 
 // Load environment variables from .env file (for local development)
 dotenv.config();
+
+export const DEFAULT_MAX_BODY_CHARS = parseInt(process.env.MAX_EMAIL_BODY_CHARS || '50000', 10);
+export const DEFAULT_MAX_ATTACHMENT_BYTES = parseInt(process.env.MAX_ATTACHMENT_BYTES || String(10 * 1024 * 1024), 10);
+const DEBUG_IMAP = process.env.DEBUG_IMAP === 'true';
+
+/**
+ * Convert HTML email content into clean, readable plain text.
+ */
+export function htmlToText(html) {
+    if (!html || typeof html !== 'string') return '';
+
+    let text = html;
+
+    // Remove head, style, script, noscript blocks and HTML comments
+    text = text.replace(/<!--[\s\S]*?-->/g, '');
+    text = text.replace(/<(head|style|script|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+
+    // Preserve link destinations for http(s) and mailto links when text differs
+    text = text.replace(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, inner) => {
+        const cleanInner = inner.replace(/<[^>]+>/g, '').trim();
+        const cleanHref = href.trim();
+        if (!cleanHref || !/^(https?:|mailto:)/i.test(cleanHref)) {
+            return cleanInner;
+        }
+        if (!cleanInner || cleanInner === cleanHref) {
+            return cleanHref;
+        }
+        return `${cleanInner} (${cleanHref})`;
+    });
+
+    // Convert block/line elements to newlines
+    text = text.replace(/<br\s*\/?>/gi, '\n');
+    text = text.replace(/<hr\s*\/?>/gi, '\n---\n');
+    text = text.replace(/<li\b[^>]*>/gi, '\n- ');
+    text = text.replace(/<\/(p|div|tr|li|h[1-6]|blockquote|section|article|header|footer|table)>/gi, '\n');
+    text = text.replace(/<(p|div|tr|h[1-6]|blockquote|section|article)\b[^>]*>/gi, '\n');
+    text = text.replace(/<\/(td|th)>/gi, ' ');
+
+    // Strip all remaining HTML tags
+    text = text.replace(/<[^>]+>/g, '');
+
+    // Decode HTML entities
+    const namedEntities = {
+        '&nbsp;': ' ',
+        '&amp;': '&',
+        '&lt;': '<',
+        '&gt;': '>',
+        '&quot;': '"',
+        '&#39;': "'",
+        '&apos;': "'",
+        '&copy;': '(c)',
+        '&reg;': '(R)',
+        '&trade;': '(TM)',
+        '&mdash;': ' - ',
+        '&ndash;': '-',
+        '&hellip;': '...',
+        '&lsquo;': "'",
+        '&rsquo;': "'",
+        '&ldquo;': '"',
+        '&rdquo;': '"'
+    };
+    text = text.replace(/&[a-zA-Z]+;|&#\d+;|&#x[0-9a-fA-F]+;/g, (entity) => {
+        const lower = entity.toLowerCase();
+        if (namedEntities[lower] !== undefined) return namedEntities[lower];
+        if (lower.startsWith('&#x')) {
+            const cp = parseInt(lower.slice(3, -1), 16);
+            return Number.isFinite(cp) ? String.fromCodePoint(cp) : entity;
+        }
+        if (lower.startsWith('&#')) {
+            const cp = parseInt(lower.slice(2, -1), 10);
+            return Number.isFinite(cp) ? String.fromCodePoint(cp) : entity;
+        }
+        return entity;
+    });
+
+    // Normalize line whitespace and collapse excessive blank lines
+    const lines = text
+        .replace(/\r\n?/g, '\n')
+        .split('\n')
+        .map(line => line.replace(/[ \t]+/g, ' ').trim());
+
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Recursively extract attachment part metadata from IMAP BODYSTRUCTURE.
+ */
+export function extractAttachmentParts(struct) {
+    const parts = [];
+    if (!struct || !Array.isArray(struct)) return parts;
+
+    const walk = (node) => {
+        if (!node) return;
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                walk(item);
+            }
+            return;
+        }
+        if (typeof node !== 'object') return;
+
+        const dispType = node.disposition?.type ? String(node.disposition.type).toLowerCase() : '';
+        const filename = node.disposition?.params?.filename || node.params?.name || null;
+        const mainType = node.type ? String(node.type).toLowerCase() : '';
+        const subType = node.subtype ? String(node.subtype).toLowerCase() : '';
+        const contentType = mainType && subType ? `${mainType}/${subType}` : (mainType || 'application/octet-stream');
+
+        const isAttachment = dispType === 'attachment' ||
+            (Boolean(filename) && !(mainType === 'text' && (subType === 'plain' || subType === 'html') && dispType !== 'attachment'));
+
+        if (isAttachment && node.partID) {
+            parts.push({
+                partId: String(node.partID),
+                filename: filename || `attachment-${parts.length + 1}`,
+                contentType,
+                encoding: node.encoding ? String(node.encoding).toLowerCase() : null,
+                size: typeof node.size === 'number' ? node.size : 0,
+                disposition: dispType || 'attachment'
+            });
+        }
+    };
+
+    walk(struct);
+    return parts;
+}
+
+/**
+ * Parse a raw RFC822 email Buffer with mailparser, handling:
+ * - text/plain with clean HTML-to-text fallback
+ * - nested message/rfc822 parts (recursively including headers + body)
+ * - attachment metadata correlated with IMAP BODYSTRUCTURE part IDs
+ * - body truncation with a visible note when exceeding maxBodyChars
+ */
+export async function parseEmailContent(rawInput, options = {}) {
+    const {
+        struct = null,
+        maxBodyChars = DEFAULT_MAX_BODY_CHARS,
+        depth = 0,
+        maxDepth = 3
+    } = options;
+
+    const rawBuffer = Buffer.isBuffer(rawInput) ? rawInput : Buffer.from(rawInput || '', 'utf8');
+    if (rawBuffer.length === 0) {
+        throw new Error('Empty raw email payload received from IMAP');
+    }
+
+    const parsed = await simpleParser(rawBuffer);
+
+    let primaryBody = '';
+    if (typeof parsed.text === 'string' && parsed.text.trim().length > 0) {
+        primaryBody = parsed.text.trim();
+    } else if (typeof parsed.html === 'string' && parsed.html.trim().length > 0) {
+        primaryBody = htmlToText(parsed.html);
+    } else if (typeof parsed.textAsHtml === 'string' && parsed.textAsHtml.trim().length > 0) {
+        primaryBody = htmlToText(parsed.textAsHtml);
+    }
+
+    const structParts = struct ? extractAttachmentParts(struct) : [];
+    const usedStructIndices = new Set();
+    const attachments = [];
+    const nestedSections = [];
+
+    const parsedAttachments = Array.isArray(parsed.attachments) ? parsed.attachments : [];
+    for (let i = 0; i < parsedAttachments.length; i++) {
+        const att = parsedAttachments[i];
+        const attType = (att.contentType || 'application/octet-stream').toLowerCase();
+
+        // Recursively expand nested message/rfc822 parts into readable headers + body
+        if (attType === 'message/rfc822' && att.content && depth < maxDepth) {
+            try {
+                const nested = await parseEmailContent(att.content, {
+                    maxBodyChars,
+                    depth: depth + 1,
+                    maxDepth
+                });
+                const headerLines = [
+                    '--- Forwarded / Nested Message ---',
+                    `From: ${nested.from}`,
+                    `To: ${nested.to}`,
+                    `Subject: ${nested.subject}`,
+                    `Date: ${nested.date}`
+                ];
+                nestedSections.push(`${headerLines.join('\n')}\n\n${nested.content}`);
+                for (const nestedAtt of nested.attachments) {
+                    attachments.push({
+                        ...nestedAtt,
+                        partId: nestedAtt.partId ? `nested-${depth + 1}.${nestedAtt.partId}` : `nested-${depth + 1}-att-${attachments.length + 1}`
+                    });
+                }
+            } catch (nestedErr) {
+                nestedSections.push(`--- Forwarded / Nested Message (parse error: ${nestedErr.message}) ---`);
+            }
+            continue;
+        }
+
+        const attFilename = att.filename || `attachment-${attachments.length + 1}`;
+        const attSize = typeof att.size === 'number' && att.size > 0
+            ? att.size
+            : (Buffer.isBuffer(att.content) ? att.content.length : 0);
+
+        // Correlate with IMAP BODYSTRUCTURE partID when available
+        let matchedIdx = structParts.findIndex((sp, idx) =>
+            !usedStructIndices.has(idx) &&
+            sp.filename &&
+            att.filename &&
+            sp.filename.toLowerCase() === att.filename.toLowerCase()
+        );
+        if (matchedIdx === -1) {
+            matchedIdx = structParts.findIndex((sp, idx) =>
+                !usedStructIndices.has(idx) &&
+                sp.contentType === attType
+            );
+        }
+        if (matchedIdx === -1) {
+            matchedIdx = structParts.findIndex((_, idx) => !usedStructIndices.has(idx));
+        }
+
+        let partId = `att-${attachments.length + 1}`;
+        if (matchedIdx !== -1) {
+            usedStructIndices.add(matchedIdx);
+            partId = structParts[matchedIdx].partId;
+        }
+
+        attachments.push({
+            partId,
+            filename: attFilename,
+            contentType: attType,
+            size: attSize,
+            contentDisposition: att.contentDisposition || 'attachment',
+            contentId: att.cid || null,
+            content: Buffer.isBuffer(att.content) ? att.content : null
+        });
+    }
+
+    const bodyParts = [];
+    if (primaryBody) bodyParts.push(primaryBody);
+    if (nestedSections.length > 0) bodyParts.push(...nestedSections);
+
+    let fullContent = bodyParts.join('\n\n').trim();
+    if (!fullContent) {
+        fullContent = 'No content available';
+    }
+
+    let truncated = false;
+    const originalLength = fullContent.length;
+    if (depth === 0 && Number.isFinite(maxBodyChars) && maxBodyChars > 0 && fullContent.length > maxBodyChars) {
+        truncated = true;
+        fullContent = `${fullContent.slice(0, maxBodyChars)}\n\n[Truncated: showing ${maxBodyChars.toLocaleString('en-US')} of ${originalLength.toLocaleString('en-US')} characters. Full body exceeded the ${maxBodyChars.toLocaleString('en-US')}-character limit.]`;
+    }
+
+    return {
+        from: parsed.from?.text || 'Unknown',
+        to: parsed.to?.text || 'Unknown',
+        subject: parsed.subject || 'No Subject',
+        date: parsed.date || 'Unknown Date',
+        messageId: parsed.messageId || null,
+        content: fullContent,
+        truncated,
+        originalLength,
+        attachments,
+        hasAttachments: attachments.length > 0 || structParts.length > 0
+    };
+}
+
+/**
+ * Format a parsed email object for read_email output.
+ */
+export function formatEmailOutput(email) {
+    const lines = [
+        `📧 Email UID: ${email.uid} (Seq #${email.sequenceNumber})`,
+        '',
+        `From: ${email.from}`,
+        `To: ${email.to}`,
+        `Subject: ${email.subject}`,
+        `Date: ${email.date}`,
+        `Size: ${email.size} bytes`,
+        `Flags: ${(email.flags && email.flags.length > 0) ? email.flags.join(', ') : 'None'}`,
+        `Has Attachments: ${email.hasAttachments ? 'Yes' : 'No'}`
+    ];
+
+    if (Array.isArray(email.attachments) && email.attachments.length > 0) {
+        lines.push(`Attachments (${email.attachments.length}):`);
+        for (const att of email.attachments) {
+            lines.push(`  - [Part ${att.partId}] ${att.filename} (${att.contentType}, ${att.size} bytes)`);
+        }
+    }
+
+    lines.push('', '--- Content ---', `${email.content}`);
+    return lines.join('\n');
+}
 
 class YahooMailMCPServer {
     constructor() {
@@ -46,7 +337,7 @@ class YahooMailMCPServer {
         const server = new Server(
             {
                 name: 'yahoo-mail-mcp',
-                version: '3.0.0',
+                version: '3.2.0',
             },
             {
                 capabilities: {
@@ -97,7 +388,7 @@ class YahooMailMCPServer {
                     },
                     {
                         name: 'read_email',
-                        description: 'Read email content using UIDs (permanent identifiers). UIDs don\'t change when emails are deleted. Get UIDs from list_emails or search_emails.',
+                        description: 'Read email content and attachment metadata using UIDs (permanent identifiers). UIDs don\'t change when emails are deleted. Get UIDs from list_emails or search_emails.',
                         inputSchema: {
                             type: 'object',
                             properties: {
@@ -114,6 +405,37 @@ class YahooMailMCPServer {
                                 }
                             },
                             required: ['uids']
+                        }
+                    },
+                    {
+                        name: 'get_attachment',
+                        description: 'Download a specific attachment from an email by UID and partId or filename. Returns base64-encoded content and metadata, subject to a size cap (default 10 MB).',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                uid: {
+                                    type: 'number',
+                                    description: 'UID of the email containing the attachment'
+                                },
+                                folder: {
+                                    type: 'string',
+                                    description: 'Folder containing the email (default: INBOX)',
+                                    default: 'INBOX'
+                                },
+                                partId: {
+                                    type: 'string',
+                                    description: 'Part ID of the attachment from read_email output (e.g., "2" or "1.2")'
+                                },
+                                filename: {
+                                    type: 'string',
+                                    description: 'Filename of the attachment from read_email output (case-insensitive match)'
+                                },
+                                maxSizeBytes: {
+                                    type: 'number',
+                                    description: 'Optional maximum attachment size in bytes (capped at server limit, default 10 MB)'
+                                }
+                            },
+                            required: ['uid']
                         }
                     },
                     {
@@ -457,6 +779,9 @@ class YahooMailMCPServer {
                     case 'read_email':
                         return await this.readEmail(args.uids, args.folder);
 
+                    case 'get_attachment':
+                        return await this.getAttachment(args);
+
                     case 'search_emails':
                         return await this.searchEmails(args?.query || '', {
                             count: args?.count || 10,
@@ -673,21 +998,22 @@ class YahooMailMCPServer {
                     return;
                 }
 
-                // Fetch with struct for attachments and size
+                // Fetch with struct and size (RFC822.SIZE) for attachments and accurate byte counts
                 const fetch = imap.seq.fetch(`${startSeq}:${endSeq}`, {
                     bodies: 'HEADER.FIELDS (FROM TO SUBJECT DATE)',
-                    struct: true
+                    struct: true,
+                    size: true
                 });
 
                 const emails = [];
 
                 fetch.on('message', (msg, seqno) => {
-                    let header = '';
+                    const headerChunks = [];
                     let attrs = null;
 
-                    msg.on('body', (stream, info) => {
+                    msg.on('body', (stream) => {
                         stream.on('data', (chunk) => {
-                            header += chunk.toString('ascii');
+                            headerChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
                         });
                     });
 
@@ -696,17 +1022,18 @@ class YahooMailMCPServer {
                     });
 
                     msg.once('end', () => {
+                        const header = Buffer.concat(headerChunks).toString('utf8');
                         const parsed = Imap.parseHeader(header);
 
                         emails.push({
-                            uid: attrs.uid,                          // NEW: Permanent UID
-                            sequenceNumber: seqno,                   // Legacy reference
+                            uid: attrs?.uid,
+                            sequenceNumber: seqno,
                             from: parsed.from?.[0] || 'Unknown',
                             subject: parsed.subject?.[0] || 'No Subject',
                             date: parsed.date?.[0] || 'Unknown Date',
-                            size: attrs.size || 0,                   // NEW: Message size in bytes
-                            flags: attrs.flags || [],                // NEW: IMAP flags
-                            hasAttachments: this.hasAttachments(attrs.struct) // NEW
+                            size: attrs?.size || 0,
+                            flags: attrs?.flags || [],
+                            hasAttachments: this.hasAttachments(attrs?.struct)
                         });
                     });
                 });
@@ -876,21 +1203,22 @@ class YahooMailMCPServer {
                     // Get the most recent results (UIDs are already sorted)
                     const limitedResults = results.slice(-count);
 
-                    // Fetch details for these UIDs
+                    // Fetch details for these UIDs including RFC822.SIZE
                     const fetch = imap.fetch(limitedResults, {
                         bodies: 'HEADER.FIELDS (FROM TO SUBJECT DATE)',
-                        struct: true
+                        struct: true,
+                        size: true
                     });
 
                     const emails = [];
 
                     fetch.on('message', (msg, seqno) => {
-                        let header = '';
+                        const headerChunks = [];
                         let attrs = null;
 
-                        msg.on('body', (stream, info) => {
+                        msg.on('body', (stream) => {
                             stream.on('data', (chunk) => {
-                                header += chunk.toString('ascii');
+                                headerChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
                             });
                         });
 
@@ -899,16 +1227,17 @@ class YahooMailMCPServer {
                         });
 
                         msg.once('end', () => {
+                            const header = Buffer.concat(headerChunks).toString('utf8');
                             const parsed = Imap.parseHeader(header);
                             emails.push({
-                                uid: attrs.uid,
+                                uid: attrs?.uid,
                                 sequenceNumber: seqno,
                                 from: parsed.from?.[0] || 'Unknown',
                                 subject: parsed.subject?.[0] || 'No Subject',
                                 date: parsed.date?.[0] || 'Unknown Date',
-                                size: attrs.size || 0,
-                                flags: attrs.flags || [],
-                                hasAttachments: this.hasAttachments(attrs.struct)
+                                size: attrs?.size || 0,
+                                flags: attrs?.flags || [],
+                                hasAttachments: this.hasAttachments(attrs?.struct)
                             });
                         });
                     });
@@ -1049,9 +1378,11 @@ class YahooMailMCPServer {
     }
 
     /**
-     * Helper method for reading multiple emails using UIDs
+     * Helper method for reading multiple emails using UIDs.
+     * Collects raw binary Buffers, awaits all async simpleParser promises before resolving,
+     * includes attachment metadata, and never silently returns empty output.
      */
-    async readEmails(uids, folder = 'INBOX') {
+    async readEmails(uids, folder = 'INBOX', options = {}) {
         // Validate input
         const validationError = this.validateUIDs(uids);
         if (validationError) {
@@ -1063,10 +1394,11 @@ class YahooMailMCPServer {
             };
         }
 
+        const maxBodyChars = options.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS;
         const imap = await this.createImapConnection();
 
         return new Promise((resolve, reject) => {
-            imap.openBox(folder, true, (err, box) => {  // true = read-only mode
+            imap.openBox(folder, true, (err) => {  // true = read-only mode
                 if (err) {
                     imap.end();
                     reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
@@ -1075,88 +1407,138 @@ class YahooMailMCPServer {
 
                 const source = uids.join(',');
 
-                // CRITICAL: Use imap.fetch() (NOT imap.seq.fetch) for UID-based fetch
+                // CRITICAL: Use imap.fetch() (NOT imap.seq.fetch) for UID-based fetch, with size: true
                 const fetch = imap.fetch(source, {
                     bodies: '',
-                    struct: true
+                    struct: true,
+                    size: true
                 });
 
                 const emails = [];
+                const parseErrors = [];
                 const foundUIDs = new Set();
+                const messagePromises = [];
 
                 fetch.on('message', (msg, seqno) => {
-                    let buffer = '';
+                    const chunks = [];
                     let attrs = null;
+                    let bodyStreamEnded = Promise.resolve();
 
-                    msg.on('body', (stream, info) => {
-                        stream.on('data', (chunk) => {
-                            buffer += chunk.toString('ascii');
+                    msg.on('body', (stream) => {
+                        bodyStreamEnded = new Promise((resStream, rejStream) => {
+                            stream.on('data', (chunk) => {
+                                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                            });
+                            stream.once('end', resStream);
+                            stream.once('error', rejStream);
                         });
                     });
 
                     msg.once('attributes', (attributes) => {
                         attrs = attributes;
-                        foundUIDs.add(attributes.uid);
+                        if (attributes && attributes.uid !== undefined) {
+                            foundUIDs.add(attributes.uid);
+                        }
                     });
 
-                    msg.once('end', () => {
-                        simpleParser(buffer, (err, parsed) => {
-                            if (err) {
-                                console.error('Error parsing email:', err);
-                                return;
-                            }
+                    const msgPromise = new Promise((resolveMsg) => {
+                        msg.once('end', async () => {
+                            const uidLabel = attrs?.uid ?? `seq#${seqno}`;
+                            try {
+                                await bodyStreamEnded;
+                                const rawBuffer = Buffer.concat(chunks);
 
-                            emails.push({
-                                uid: attrs.uid,
-                                sequenceNumber: seqno,  // Still include for reference
-                                from: parsed.from?.text || 'Unknown',
-                                to: parsed.to?.text || 'Unknown',
-                                subject: parsed.subject || 'No Subject',
-                                date: parsed.date || 'Unknown Date',
-                                size: attrs.size || 0,
-                                flags: attrs.flags || [],
-                                hasAttachments: this.hasAttachments(attrs.struct),
-                                content: parsed.text || parsed.html || 'No content available'
-                            });
+                                if (DEBUG_IMAP) {
+                                    console.error(`[IMAP DEBUG] UID ${uidLabel} (Seq #${seqno}) rawBytes=${rawBuffer.length} size=${attrs?.size ?? 'unknown'} flags=${JSON.stringify(attrs?.flags || [])}`);
+                                    console.error(`[IMAP DEBUG] UID ${uidLabel} BODYSTRUCTURE:`, JSON.stringify(attrs?.struct || null));
+                                }
+
+                                const parsed = await parseEmailContent(rawBuffer, {
+                                    struct: attrs?.struct || null,
+                                    maxBodyChars
+                                });
+
+                                emails.push({
+                                    uid: attrs?.uid ?? seqno,
+                                    sequenceNumber: seqno,
+                                    from: parsed.from,
+                                    to: parsed.to,
+                                    subject: parsed.subject,
+                                    date: parsed.date,
+                                    size: attrs?.size || rawBuffer.length,
+                                    flags: attrs?.flags || [],
+                                    hasAttachments: parsed.hasAttachments || this.hasAttachments(attrs?.struct),
+                                    attachments: parsed.attachments.map(({ content, ...meta }) => meta),
+                                    content: parsed.content,
+                                    truncated: parsed.truncated
+                                });
+                            } catch (parseErr) {
+                                console.error(`[readEmails] Error parsing UID ${uidLabel} in "${folder}":`, parseErr);
+                                console.error(`[readEmails] UID ${uidLabel} attrs:`, JSON.stringify({
+                                    uid: attrs?.uid,
+                                    size: attrs?.size,
+                                    flags: attrs?.flags,
+                                    struct: attrs?.struct
+                                }));
+                                parseErrors.push({
+                                    uid: uidLabel,
+                                    reason: parseErr?.message || String(parseErr)
+                                });
+                            } finally {
+                                resolveMsg();
+                            }
                         });
                     });
+
+                    messagePromises.push(msgPromise);
                 });
 
-                fetch.once('error', (err) => {
+                fetch.once('error', (fetchErr) => {
                     imap.end();
-                    reject(err);
+                    reject(new Error(`IMAP fetch failed for UID(s) ${uids.join(', ')} in folder "${folder}": ${fetchErr.message}`));
                 });
 
-                fetch.once('end', () => {
-                    imap.end();
+                fetch.once('end', async () => {
+                    try {
+                        // CRITICAL: Wait for all async simpleParser promises to settle before finalizing
+                        await Promise.all(messagePromises);
+                    } finally {
+                        imap.end();
+                    }
 
-                    // Check for missing UIDs
                     const missingUIDs = uids.filter(uid => !foundUIDs.has(uid));
-                    if (missingUIDs.length > 0) {
-                        reject(new Error(
-                            `UIDs not found: ${missingUIDs.join(', ')}. ` +
-                            `Found ${emails.length} of ${uids.length} requested emails. ` +
-                            `Missing UIDs may have been deleted or moved to another folder.`
-                        ));
+
+                    if (emails.length === 0) {
+                        const details = [];
+                        if (missingUIDs.length > 0) {
+                            details.push(`UID(s) not found in "${folder}": ${missingUIDs.join(', ')} (may have been deleted or moved)`);
+                        }
+                        if (parseErrors.length > 0) {
+                            details.push(parseErrors.map(e => `UID ${e.uid}: ${e.reason}`).join('; '));
+                        }
+                        if (details.length === 0) {
+                            details.push(`IMAP returned no message content for UID(s) ${uids.join(', ')} in "${folder}"`);
+                        }
+                        reject(new Error(`Failed to read email(s): ${details.join(' | ')}`));
                         return;
                     }
 
                     // Sort by UID for consistent output
                     emails.sort((a, b) => a.uid - b.uid);
 
-                    // Format output
-                    const emailContent = emails.map(email =>
-                        `📧 Email UID: ${email.uid} (Seq #${email.sequenceNumber})\n\n` +
-                        `From: ${email.from}\n` +
-                        `To: ${email.to}\n` +
-                        `Subject: ${email.subject}\n` +
-                        `Date: ${email.date}\n` +
-                        `Size: ${email.size} bytes\n` +
-                        `Flags: ${email.flags.join(', ') || 'None'}\n` +
-                        `Has Attachments: ${email.hasAttachments ? 'Yes' : 'No'}\n\n` +
-                        `--- Content ---\n` +
-                        `${email.content}`
-                    ).join('\n\n' + '='.repeat(80) + '\n\n');
+                    const sections = emails.map(email => formatEmailOutput(email));
+
+                    if (parseErrors.length > 0) {
+                        for (const errItem of parseErrors) {
+                            sections.push(`Error reading Email UID ${errItem.uid} in "${folder}": ${errItem.reason}`);
+                        }
+                    }
+
+                    if (missingUIDs.length > 0) {
+                        sections.push(`Error: UID(s) not found in "${folder}": ${missingUIDs.join(', ')} (may have been deleted or moved).`);
+                    }
+
+                    const emailContent = sections.join('\n\n' + '='.repeat(80) + '\n\n');
 
                     resolve({
                         content: [{
@@ -1164,6 +1546,176 @@ class YahooMailMCPServer {
                             text: emailContent
                         }]
                     });
+                });
+            });
+        });
+    }
+
+    /**
+     * Download a specific attachment from an email by UID and partId or filename.
+     * Returns base64-encoded content and metadata, enforcing a size cap.
+     */
+    async getAttachment(args = {}) {
+        const {
+            uid,
+            folder = 'INBOX',
+            partId = null,
+            filename = null,
+            maxSizeBytes = DEFAULT_MAX_ATTACHMENT_BYTES
+        } = args;
+
+        if (uid === undefined || uid === null || typeof uid !== 'number' || !Number.isFinite(uid)) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: 'Error: uid must be a valid number'
+                }]
+            };
+        }
+
+        if (!partId && !filename) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: `Error: Must provide either partId or filename to retrieve an attachment for UID ${uid}`
+                }]
+            };
+        }
+
+        const effectiveMaxBytes = Math.min(
+            Number.isFinite(maxSizeBytes) && maxSizeBytes > 0 ? maxSizeBytes : DEFAULT_MAX_ATTACHMENT_BYTES,
+            DEFAULT_MAX_ATTACHMENT_BYTES
+        );
+
+        const imap = await this.createImapConnection();
+
+        return new Promise((resolve, reject) => {
+            imap.openBox(folder, true, (err) => {
+                if (err) {
+                    imap.end();
+                    reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
+                    return;
+                }
+
+                const fetch = imap.fetch([uid], {
+                    bodies: '',
+                    struct: true,
+                    size: true
+                });
+
+                let found = false;
+                let messagePromise = null;
+
+                fetch.on('message', (msg) => {
+                    found = true;
+                    const chunks = [];
+                    let attrs = null;
+                    let bodyStreamEnded = Promise.resolve();
+
+                    msg.on('body', (stream) => {
+                        bodyStreamEnded = new Promise((resStream, rejStream) => {
+                            stream.on('data', (chunk) => {
+                                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                            });
+                            stream.once('end', resStream);
+                            stream.once('error', rejStream);
+                        });
+                    });
+
+                    msg.once('attributes', (attributes) => {
+                        attrs = attributes;
+                    });
+
+                    messagePromise = new Promise((resolveMsg, rejectMsg) => {
+                        msg.once('end', async () => {
+                            try {
+                                await bodyStreamEnded;
+                                const rawBuffer = Buffer.concat(chunks);
+                                const parsed = await parseEmailContent(rawBuffer, {
+                                    struct: attrs?.struct || null
+                                });
+                                resolveMsg(parsed);
+                            } catch (parseErr) {
+                                rejectMsg(new Error(`Failed to parse UID ${uid} in "${folder}": ${parseErr.message}`));
+                            }
+                        });
+                    });
+                });
+
+                fetch.once('error', (fetchErr) => {
+                    imap.end();
+                    reject(new Error(`Failed to fetch UID ${uid} in "${folder}": ${fetchErr.message}`));
+                });
+
+                fetch.once('end', async () => {
+                    try {
+                        if (!found || !messagePromise) {
+                            reject(new Error(`Email with UID ${uid} not found in folder "${folder}"`));
+                            return;
+                        }
+
+                        const parsed = await messagePromise;
+                        const attachments = parsed.attachments || [];
+
+                        if (attachments.length === 0) {
+                            reject(new Error(`Email UID ${uid} in "${folder}" has no downloadable attachments`));
+                            return;
+                        }
+
+                        let match = null;
+                        if (partId) {
+                            match = attachments.find(a => String(a.partId) === String(partId));
+                        }
+                        if (!match && filename) {
+                            const target = String(filename).toLowerCase();
+                            match = attachments.find(a => (a.filename || '').toLowerCase() === target);
+                        }
+
+                        if (!match) {
+                            const available = attachments
+                                .map(a => `[Part ${a.partId}] ${a.filename} (${a.contentType}, ${a.size} bytes)`)
+                                .join('; ');
+                            reject(new Error(
+                                `Attachment not found on UID ${uid} (requested partId=${partId || 'none'}, filename=${filename || 'none'}). ` +
+                                `Available attachments: ${available}`
+                            ));
+                            return;
+                        }
+
+                        const contentBuf = match.content;
+                        if (!Buffer.isBuffer(contentBuf)) {
+                            reject(new Error(`Attachment "${match.filename}" on UID ${uid} had no binary payload`));
+                            return;
+                        }
+
+                        if (contentBuf.length > effectiveMaxBytes) {
+                            reject(new Error(
+                                `Attachment "${match.filename}" on UID ${uid} is ${contentBuf.length} bytes, ` +
+                                `which exceeds the ${effectiveMaxBytes}-byte limit`
+                            ));
+                            return;
+                        }
+
+                        resolve({
+                            content: [{
+                                type: 'text',
+                                text: JSON.stringify({
+                                    uid,
+                                    folder,
+                                    partId: match.partId,
+                                    filename: match.filename,
+                                    contentType: match.contentType,
+                                    size: contentBuf.length,
+                                    encoding: 'base64',
+                                    contentBase64: contentBuf.toString('base64')
+                                }, null, 2)
+                            }]
+                        });
+                    } catch (errFinal) {
+                        reject(errFinal);
+                    } finally {
+                        imap.end();
+                    }
                 });
             });
         });
@@ -1254,29 +1806,10 @@ class YahooMailMCPServer {
     }
 
     /**
-     * Helper: Detect if email has attachments from BODYSTRUCTURE
+     * Helper: Detect if email has attachments from BODYSTRUCTURE (case-insensitive)
      */
     hasAttachments(struct) {
-        if (!struct || !Array.isArray(struct)) return false;
-
-        // Recursive check for attachment disposition
-        const checkPart = (part) => {
-            if (!part) return false;
-
-            // Check if this part is an attachment
-            if (part.disposition && part.disposition.type === 'attachment') {
-                return true;
-            }
-
-            // Recursively check sub-parts
-            if (Array.isArray(part)) {
-                return part.some(p => checkPart(p));
-            }
-
-            return false;
-        };
-
-        return checkPart(struct);
+        return extractAttachmentParts(struct).length > 0;
     }
 
     /**
@@ -1405,19 +1938,23 @@ class YahooMailMCPServer {
 
                 fetch.on('message', (msg) => {
                     found = true;
-                    let buffer = '';
+                    const chunks = [];
+                    let bodyStreamEnded = Promise.resolve();
                     msg.on('body', (stream) => {
-                        stream.on('data', (chunk) => {
-                            buffer += chunk.toString('utf8');
+                        bodyStreamEnded = new Promise((resStream, rejStream) => {
+                            stream.on('data', (chunk) => {
+                                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                            });
+                            stream.once('end', resStream);
+                            stream.once('error', rejStream);
                         });
                     });
-                    msg.once('end', () => {
-                        simpleParser(buffer, (parseErr, parsed) => {
+                    msg.once('end', async () => {
+                        try {
+                            await bodyStreamEnded;
+                            const rawBuffer = Buffer.concat(chunks);
+                            const parsed = await simpleParser(rawBuffer);
                             imap.end();
-                            if (parseErr) {
-                                reject(new Error(`Failed to parse original email: ${parseErr.message}`));
-                                return;
-                            }
 
                             const selfEmail = (process.env.YAHOO_EMAIL || '').toLowerCase();
                             const extractAddrs = (addrObj) => {
@@ -1457,7 +1994,10 @@ class YahooMailMCPServer {
                                 inReplyTo: parsed.messageId || undefined,
                                 references: refs.length > 0 ? refs.join(' ') : undefined
                             });
-                        });
+                        } catch (parseErr) {
+                            imap.end();
+                            reject(new Error(`Failed to parse original email UID ${uid}: ${parseErr.message}`));
+                        }
                     });
                 });
 
@@ -2080,7 +2620,7 @@ class YahooMailMCPServer {
             res.json({
                 status: 'ok',
                 service: 'yahoo-mail-mcp',
-                version: '3.0.0',
+                version: '3.2.0',
                 timestamp: new Date().toISOString(),
                 environment: {
                     nodeVersion: process.version,
@@ -2217,7 +2757,7 @@ class YahooMailMCPServer {
         app.get('/', (req, res) => {
             res.json({
                 name: 'Yahoo Mail MCP Server',
-                version: '3.0.0',
+                version: '3.2.0',
                 description: 'MCP server for Yahoo Mail access via IMAP',
                 endpoints: {
                     health: '/health',
@@ -2228,6 +2768,7 @@ class YahooMailMCPServer {
                 tools: [
                     'list_emails',
                     'read_email',
+                    'get_attachment',
                     'search_emails',
                     'delete_emails',
                     'archive_emails',
@@ -2235,7 +2776,11 @@ class YahooMailMCPServer {
                     'mark_as_unread',
                     'flag_emails',
                     'unflag_emails',
-                    'move_emails'
+                    'move_emails',
+                    'list_folders',
+                    'create_draft',
+                    'reply_email',
+                    'send_email'
                 ]
             });
         });
@@ -2248,6 +2793,11 @@ class YahooMailMCPServer {
     }
 }
 
-// Start the server
-const server = new YahooMailMCPServer();
-server.run().catch(console.error);
+export { YahooMailMCPServer };
+
+// Start the server only when executed directly (not when imported by tests)
+const isMainModule = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+if (isMainModule) {
+    const server = new YahooMailMCPServer();
+    server.run().catch(console.error);
+}
