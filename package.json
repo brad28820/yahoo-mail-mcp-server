@@ -1,12 +1,13 @@
 {
   "name": "yahoo-mail-mcp-server",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "Yahoo Mail MCP Server with OAuth2, IMAP, and SMTP support",
   "main": "server.js",
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "start:sse": "TRANSPORT_MODE=sse node server.js"
+    "start:sse": "TRANSPORT_MODE=sse node server.js",
+    "test": "node --test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.24.3",
