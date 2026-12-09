@@ -5,7 +5,9 @@ import { PassThrough } from 'node:stream';
 import {
     YahooMailMCPServer,
     htmlToText,
-    parseEmailContent
+    parseEmailContent,
+    extractAttachmentText,
+    DEFAULT_MAX_INLINE_BASE64_BYTES
 } from '../server.js';
 
 /**
@@ -268,8 +270,8 @@ test('Case 1b: Nested message/rfc822 parts (inline and attachment) include forwa
     }
 });
 
-test('Case 2: Gmail forward with PDF attachment lists metadata in read_email and downloads via get_attachment', async () => {
-    const { raw, pdfBytes, struct } = buildGmailForwardWithPdf(256 * 1024); // 256 KB PDF
+test('Case 2: Gmail forward with PDF attachment lists metadata in read_email and respects token-saving get_attachment modes', async () => {
+    const { raw, pdfBytes, struct } = buildGmailForwardWithPdf(64 * 1024); // 64 KB PDF (within 128 KB base64 cap)
     const server = new YahooMailMCPServer();
     const makeImap = () => createMockImap({
         messages: [{
@@ -291,10 +293,10 @@ test('Case 2: Gmail forward with PDF attachment lists metadata in read_email and
     assert.match(text, /Drop off at any UPS Store before Dec 15\./);
     assert.match(text, /Has Attachments: Yes/);
     assert.match(text, /Attachments \(1\):/);
-    assert.match(text, /\[Part 2\] amazon-ups-return-codes\.pdf \(application\/pdf, 262144 bytes\)/);
+    assert.match(text, /\[Part 2\] amazon-ups-return-codes\.pdf \(application\/pdf, 65536 bytes\)/);
 
-    // 2b. get_attachment by partId returns exact base64 PDF bytes
-    const attResult = await server.getAttachment({ uid: 718243, folder: 'INBOX', partId: '2' });
+    // 2b. get_attachment with explicit mode="base64" returns exact bytes when <= 128 KB
+    const attResult = await server.getAttachment({ uid: 718243, folder: 'INBOX', partId: '2', mode: 'base64' });
     const attJson = JSON.parse(attResult.content[0].text);
     assert.equal(attJson.uid, 718243);
     assert.equal(attJson.partId, '2');
@@ -304,13 +306,13 @@ test('Case 2: Gmail forward with PDF attachment lists metadata in read_email and
     assert.equal(Buffer.from(attJson.contentBase64, 'base64').equals(pdfBytes), true);
 
     // 2c. get_attachment by filename (case-insensitive) also works
-    const attByName = await server.getAttachment({ uid: 718243, filename: 'AMAZON-UPS-RETURN-CODES.PDF' });
+    const attByName = await server.getAttachment({ uid: 718243, filename: 'AMAZON-UPS-RETURN-CODES.PDF', mode: 'base64' });
     const attByNameJson = JSON.parse(attByName.content[0].text);
     assert.equal(attByNameJson.partId, '2');
 
-    // 2d. get_attachment enforces size cap with explicit error
+    // 2d. get_attachment mode="base64" enforces size cap with explicit error
     await assert.rejects(
-        () => server.getAttachment({ uid: 718243, partId: '2', maxSizeBytes: 1024 }),
+        () => server.getAttachment({ uid: 718243, partId: '2', mode: 'base64', maxSizeBytes: 1024 }),
         /exceeds the 1024-byte limit/
     );
 });
@@ -416,4 +418,293 @@ test('list_emails and search_emails request size: true and populate non-zero siz
     assert.equal(searchImap.fetchCalls[0].options.size, true);
     assert.equal(searchData.emails[0].size, 2516582);
     assert.equal(searchData.emails[0].hasAttachments, true);
+});
+
+// ============================================================================
+// Helper: Build a valid single-page PDF 1.4 Buffer (optionally padded to simulate multi-MB PDFs)
+// ============================================================================
+function buildValidPdf(text, padBytes = 0) {
+    const escaped = String(text || '').replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+    const contentStream = text
+        ? `BT\n/F1 12 Tf\n72 720 Td\n(${escaped}) Tj\nET\n`
+        : '';
+
+    const objects = [
+        '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+        '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+        '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n',
+        `4 0 obj\n<< /Length ${Buffer.byteLength(contentStream, 'utf8')} >>\nstream\n${contentStream}endstream\nendobj\n`,
+        '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n'
+    ];
+
+    let body = '%PDF-1.4\n';
+    if (padBytes > 0) {
+        // Add PDF comment padding lines to simulate large multi-MB PDFs while remaining valid PDF 1.4
+        const line = '%' + 'A'.repeat(99) + '\n';
+        const repeats = Math.ceil(padBytes / line.length);
+        body += line.repeat(repeats);
+    }
+
+    const offsets = [0];
+    for (const obj of objects) {
+        offsets.push(Buffer.byteLength(body, 'utf8'));
+        body += obj;
+    }
+
+    const xrefOffset = Buffer.byteLength(body, 'utf8');
+    body += `xref\n0 ${objects.length + 1}\n`;
+    body += '0000000000 65535 f \n';
+    for (let i = 1; i < offsets.length; i++) {
+        body += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+    }
+    body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+    return Buffer.from(body, 'utf8');
+}
+
+function buildEmailWithAttachment({ filename, contentType, contentBuf, partId = '2' }) {
+    const b64 = contentBuf.toString('base64').match(/.{1,76}/g).join('\r\n');
+    const [mainType, subType] = contentType.split('/');
+    const raw = [
+        'From: sender@example.com',
+        'To: bradsmith28820@yahoo.com',
+        `Subject: Attachment ${filename}`,
+        'Date: Tue, 8 Dec 2026 12:00:00 +0000',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/mixed; boundary="att_bound"',
+        '',
+        '--att_bound',
+        'Content-Type: text/plain; charset="UTF-8"',
+        '',
+        'See attached.',
+        '--att_bound',
+        `Content-Type: ${contentType}; name="${filename}"`,
+        `Content-Disposition: attachment; filename="${filename}"`,
+        'Content-Transfer-Encoding: base64',
+        '',
+        b64,
+        '--att_bound--',
+        ''
+    ].join('\r\n');
+
+    const struct = [
+        { type: 'mixed' },
+        [{ partID: '1', type: 'text', subtype: 'plain', size: 13 }],
+        [{
+            partID: partId,
+            type: mainType,
+            subtype: subType || 'octet-stream',
+            params: { name: filename },
+            disposition: { type: 'ATTACHMENT', params: { filename } },
+            encoding: 'BASE64',
+            size: contentBuf.length
+        }]
+    ];
+
+    return { raw, struct };
+}
+
+test('Large 2.6 MB PDF in mode="auto" returns compact extracted text + signed downloadUrl with zero base64', async () => {
+    const prevSecret = process.env.OAUTH_CLIENT_SECRET;
+    process.env.OAUTH_CLIENT_SECRET = 'test-oauth-secret-key';
+
+    try {
+        const pdfBuf = buildValidPdf('Amazon UPS Return Code: 1Z999AA10123456784 - Drop off by Dec 15', 2.6 * 1024 * 1024);
+        assert.ok(pdfBuf.length > 2_520_355, 'Fixture PDF should exceed the 2.52 MB production failure size');
+
+        const { raw, struct } = buildEmailWithAttachment({
+            filename: 'amazon-ups-return-codes.pdf',
+            contentType: 'application/pdf',
+            contentBuf: pdfBuf
+        });
+
+        const server = new YahooMailMCPServer();
+        server.createImapConnection = async () => createMockImap({
+            messages: [{ uid: 718243, seqno: 9650, raw, struct }]
+        });
+
+        const res = await server.getAttachment(
+            { uid: 718243, partId: '2' },
+            { baseUrl: 'https://yahoo-mail-mcp-server-0djn.onrender.com' }
+        );
+        const rawText = res.content[0].text;
+        const data = JSON.parse(rawText);
+
+        assert.equal(data.encoding, 'text');
+        assert.equal(data.contentBase64, undefined, 'mode="auto" must never include base64');
+        assert.equal(data.pageCount, 1);
+        assert.match(data.text, /1Z999AA10123456784/);
+        assert.ok(data.downloadUrl.startsWith('https://yahoo-mail-mcp-server-0djn.onrender.com/attachments/download?token='));
+        assert.ok(rawText.length < 1000, `Response should be tiny (< 1 KB), got ${rawText.length} chars`);
+
+        // Explicit mode="base64" must reject > 128 KB PDF
+        await assert.rejects(
+            () => server.getAttachment({ uid: 718243, partId: '2', mode: 'base64' }),
+            new RegExp(`exceeds the ${DEFAULT_MAX_INLINE_BASE64_BYTES}-byte limit`)
+        );
+    } finally {
+        if (prevSecret === undefined) delete process.env.OAUTH_CLIENT_SECRET;
+        else process.env.OAUTH_CLIENT_SECRET = prevSecret;
+    }
+});
+
+test('Scanned / image-only PDF flags likelyScanned and returns signed downloadUrl without base64', async () => {
+    const prevSecret = process.env.OAUTH_CLIENT_SECRET;
+    process.env.OAUTH_CLIENT_SECRET = 'test-oauth-secret-key';
+
+    try {
+        const scannedPdf = buildValidPdf('', 8192); // Valid PDF with empty text stream > 2 KB
+        const { raw, struct } = buildEmailWithAttachment({
+            filename: 'scanned-qr-code.pdf',
+            contentType: 'application/pdf',
+            contentBuf: scannedPdf
+        });
+
+        const server = new YahooMailMCPServer();
+        server.createImapConnection = async () => createMockImap({
+            messages: [{ uid: 800001, seqno: 1, raw, struct }]
+        });
+
+        const res = await server.getAttachment(
+            { uid: 800001, partId: '2' },
+            { baseUrl: 'https://example.onrender.com' }
+        );
+        const data = JSON.parse(res.content[0].text);
+
+        assert.equal(data.likelyScanned, true);
+        assert.equal(data.contentBase64, undefined);
+        assert.ok(data.downloadUrl.includes('/attachments/download?token='));
+        assert.match(data.note, /image-based\/scanned/i);
+    } finally {
+        if (prevSecret === undefined) delete process.env.OAUTH_CLIENT_SECRET;
+        else process.env.OAUTH_CLIENT_SECRET = prevSecret;
+    }
+});
+
+test('Text, CSV, and HTML attachments extract compact text with truncation; binaries omit base64', async () => {
+    const prevSecret = process.env.OAUTH_CLIENT_SECRET;
+    process.env.OAUTH_CLIENT_SECRET = 'test-oauth-secret-key';
+
+    try {
+        // Direct extractAttachmentText checks
+        const csvRes = await extractAttachmentText(Buffer.from('a,b,c\n1,2,3\n'.repeat(200)), 'text/csv', 'report.csv', { maxTextChars: 100 });
+        assert.equal(csvRes.kind, 'text');
+        assert.equal(csvRes.truncated, true);
+        assert.match(csvRes.text, /\[Truncated: showing 100 of/);
+
+        const htmlRes = await extractAttachmentText(Buffer.from('<style>b{color:red}</style><p>Invoice <b>#42</b></p>'), 'text/html', 'invoice.html');
+        assert.equal(htmlRes.kind, 'html');
+        assert.equal(htmlRes.text, 'Invoice #42');
+
+        // Binary PNG in mode="auto" -> metadata + downloadUrl only (zero base64)
+        const pngBuf = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(1024, 0x00)]);
+        const { raw, struct } = buildEmailWithAttachment({
+            filename: 'receipt.png',
+            contentType: 'image/png',
+            contentBuf: pngBuf
+        });
+
+        const server = new YahooMailMCPServer();
+        server.createImapConnection = async () => createMockImap({
+            messages: [{ uid: 800002, seqno: 1, raw, struct }]
+        });
+
+        const res = await server.getAttachment(
+            { uid: 800002, partId: '2' },
+            { baseUrl: 'https://example.onrender.com' }
+        );
+        const data = JSON.parse(res.content[0].text);
+        assert.equal(data.contentBase64, undefined);
+        assert.equal(data.filename, 'receipt.png');
+        assert.ok(data.downloadUrl.includes('/attachments/download?token='));
+        assert.match(data.note, /base64 omitted/i);
+
+        // mode="text" on binary -> explicit error
+        await assert.rejects(
+            () => server.getAttachment({ uid: 800002, partId: '2', mode: 'text' }),
+            /binary file and cannot be extracted as text/i
+        );
+    } finally {
+        if (prevSecret === undefined) delete process.env.OAUTH_CLIENT_SECRET;
+        else process.env.OAUTH_CLIENT_SECRET = prevSecret;
+    }
+});
+
+test('mode="download_url" uses lightweight BODYSTRUCTURE fetch without downloading full message body', async () => {
+    const prevSecret = process.env.OAUTH_CLIENT_SECRET;
+    process.env.OAUTH_CLIENT_SECRET = 'test-oauth-secret-key';
+
+    try {
+        const pdfBuf = Buffer.alloc(1024, 0x42);
+        const { raw, struct } = buildEmailWithAttachment({
+            filename: 'huge-manual.pdf',
+            contentType: 'application/pdf',
+            contentBuf: pdfBuf
+        });
+
+        const mockImap = createMockImap({
+            messages: [{ uid: 800003, seqno: 1, raw, struct }]
+        });
+        const server = new YahooMailMCPServer();
+        server.createImapConnection = async () => mockImap;
+
+        const res = await server.getAttachment(
+            { uid: 800003, partId: '2', mode: 'download_url' },
+            { baseUrl: 'https://example.onrender.com' }
+        );
+        const data = JSON.parse(res.content[0].text);
+
+        assert.equal(mockImap.fetchCalls.length, 1);
+        assert.equal(mockImap.fetchCalls[0].options.bodies, undefined, 'BODYSTRUCTURE lookup must not fetch full bodies');
+        assert.equal(mockImap.fetchCalls[0].options.struct, true);
+        assert.equal(data.filename, 'huge-manual.pdf');
+        assert.equal(data.contentBase64, undefined);
+        assert.equal(data.text, undefined);
+        assert.ok(data.downloadUrl.startsWith('https://example.onrender.com/attachments/download?token='));
+    } finally {
+        if (prevSecret === undefined) delete process.env.OAUTH_CLIENT_SECRET;
+        else process.env.OAUTH_CLIENT_SECRET = prevSecret;
+    }
+});
+
+test('Signed attachment download tokens enforce expiry, signature integrity, and OAuth domain separation', () => {
+    const prevSecret = process.env.OAUTH_CLIENT_SECRET;
+    process.env.OAUTH_CLIENT_SECRET = 'test-oauth-secret-key';
+
+    try {
+        const server = new YahooMailMCPServer();
+
+        const attToken = server.signAttachmentToken({
+            uid: 718243,
+            folder: 'INBOX',
+            partId: '2',
+            filename: 'amazon-ups-return-codes.pdf'
+        }, 60);
+        assert.ok(attToken);
+
+        // Valid attachment token verifies cleanly
+        const claims = server.verifyAttachmentToken(attToken);
+        assert.equal(claims.uid, 718243);
+        assert.equal(claims.folder, 'INBOX');
+        assert.equal(claims.partId, '2');
+
+        // Domain separation: attachment token MUST NOT pass OAuth Bearer verification
+        assert.equal(server.verifyAccessToken(attToken), false);
+
+        // Domain separation: OAuth access token MUST NOT pass attachment download verification
+        const oauthToken = server.signAccessToken('client-123', 'mcp', 3600);
+        assert.equal(server.verifyAccessToken(oauthToken), true);
+        assert.equal(server.verifyAttachmentToken(oauthToken), null);
+
+        // Tampered token fails
+        const [p, s] = attToken.split('.');
+        const tamperedSig = s.slice(0, -1) + (s.endsWith('a') ? 'b' : 'a');
+        assert.equal(server.verifyAttachmentToken(`${p}.${tamperedSig}`), null);
+
+        // Expired token fails
+        const expiredToken = server.signAttachmentToken({ uid: 718243, partId: '2' }, -10);
+        assert.equal(server.verifyAttachmentToken(expiredToken), null);
+    } finally {
+        if (prevSecret === undefined) delete process.env.OAUTH_CLIENT_SECRET;
+        else process.env.OAUTH_CLIENT_SECRET = prevSecret;
+    }
 });

@@ -19,13 +19,112 @@ import crypto from 'crypto';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { fileURLToPath } from 'url';
+import { createRequire } from 'module';
+
+const require = createRequire(import.meta.url);
+// Import internal module directly to avoid pdf-parse@1.1.1's index.js test-file side effect
+const pdfParse = require('pdf-parse/lib/pdf-parse.js');
 
 // Load environment variables from .env file (for local development)
 dotenv.config();
 
 export const DEFAULT_MAX_BODY_CHARS = parseInt(process.env.MAX_EMAIL_BODY_CHARS || '50000', 10);
 export const DEFAULT_MAX_ATTACHMENT_BYTES = parseInt(process.env.MAX_ATTACHMENT_BYTES || String(10 * 1024 * 1024), 10);
+export const DEFAULT_MAX_ATTACHMENT_TEXT_CHARS = parseInt(process.env.MAX_ATTACHMENT_TEXT_CHARS || '20000', 10);
+export const DEFAULT_MAX_INLINE_BASE64_BYTES = parseInt(process.env.MAX_INLINE_BASE64_BYTES || String(128 * 1024), 10);
+export const DEFAULT_ATTACHMENT_URL_TTL_SECONDS = parseInt(process.env.ATTACHMENT_URL_TTL_SECONDS || '900', 10);
 const DEBUG_IMAP = process.env.DEBUG_IMAP === 'true';
+
+const TEXT_CONTENT_TYPES = new Set([
+    'application/json',
+    'application/xml',
+    'application/javascript',
+    'application/x-javascript',
+    'application/csv',
+    'application/yaml',
+    'application/x-yaml',
+    'application/xhtml+xml',
+    'message/rfc822'
+]);
+
+const TEXT_FILE_EXTENSIONS = new Set([
+    '.txt', '.csv', '.tsv', '.json', '.xml', '.md', '.markdown',
+    '.log', '.yaml', '.yml', '.ini', '.conf', '.ics', '.eml', '.rtf'
+]);
+
+/**
+ * Extract compact plain text from supported attachment buffers (PDF, HTML, plain/structured text).
+ * Returns null if the attachment is a non-text binary format.
+ */
+export async function extractAttachmentText(buffer, contentType = '', filename = '', options = {}) {
+    if (!Buffer.isBuffer(buffer)) return null;
+
+    const maxChars = Number.isFinite(options.maxTextChars) && options.maxTextChars > 0
+        ? Math.min(options.maxTextChars, DEFAULT_MAX_BODY_CHARS)
+        : DEFAULT_MAX_ATTACHMENT_TEXT_CHARS;
+
+    const lowerType = String(contentType || '').split(';')[0].trim().toLowerCase();
+    const lowerName = String(filename || '').trim().toLowerCase();
+    const extMatch = lowerName.match(/(\.[a-z0-9]+)$/);
+    const ext = extMatch ? extMatch[1] : '';
+
+    const truncateText = (rawText) => {
+        const normalized = String(rawText || '')
+            .replace(/\r\n?/g, '\n')
+            .split('\n')
+            .map(line => line.replace(/[ \t]+$/g, ''))
+            .join('\n')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+
+        const originalTextLength = normalized.length;
+        if (originalTextLength > maxChars) {
+            return {
+                text: `${normalized.slice(0, maxChars)}\n\n[Truncated: showing ${maxChars.toLocaleString('en-US')} of ${originalTextLength.toLocaleString('en-US')} chars]`,
+                truncated: true,
+                originalTextLength
+            };
+        }
+        return {
+            text: normalized,
+            truncated: false,
+            originalTextLength
+        };
+    };
+
+    // 1. PDF extraction
+    if (lowerType === 'application/pdf' || ext === '.pdf') {
+        const pdfData = await pdfParse(buffer);
+        const result = truncateText(pdfData?.text || '');
+        const likelyScanned = result.originalTextLength < 40 && buffer.length > 2048;
+        return {
+            kind: 'pdf',
+            pageCount: typeof pdfData?.numpages === 'number' ? pdfData.numpages : null,
+            likelyScanned,
+            ...result
+        };
+    }
+
+    // 2. HTML extraction
+    if (lowerType === 'text/html' || ext === '.html' || ext === '.htm') {
+        const result = truncateText(htmlToText(buffer.toString('utf8')));
+        return {
+            kind: 'html',
+            ...result
+        };
+    }
+
+    // 3. Plain / structured text extraction
+    if (lowerType.startsWith('text/') || TEXT_CONTENT_TYPES.has(lowerType) || TEXT_FILE_EXTENSIONS.has(ext)) {
+        const result = truncateText(buffer.toString('utf8'));
+        return {
+            kind: 'text',
+            ...result
+        };
+    }
+
+    return null;
+}
 
 /**
  * Convert HTML email content into clean, readable plain text.
@@ -326,6 +425,11 @@ class YahooMailMCPServer {
         // In production, use Redis with short TTL (60 seconds)
         this.authCodes = new Map();
 
+        // Public base URL for signed attachment download links (resolved from env or HTTP requests)
+        this.publicBaseUrl = process.env.PUBLIC_BASE_URL
+            ? process.env.PUBLIC_BASE_URL.replace(/\/+$/, '')
+            : null;
+
         this.server = this.createMcpServer();
         this.setupErrorHandling();
     }
@@ -333,7 +437,7 @@ class YahooMailMCPServer {
     /**
      * Create a configured MCP Server instance (used for stdio, SSE, and stateless Streamable HTTP)
      */
-    createMcpServer() {
+    createMcpServer(context = {}) {
         const server = new Server(
             {
                 name: 'yahoo-mail-mcp',
@@ -346,7 +450,7 @@ class YahooMailMCPServer {
             }
         );
 
-        this.setupToolHandlers(server);
+        this.setupToolHandlers(server, context);
         server.onerror = (error) => {
             console.error('[MCP Error]', error);
         };
@@ -357,7 +461,7 @@ class YahooMailMCPServer {
     /**
      * Setup MCP tool handlers
      */
-    setupToolHandlers(targetServer = this.server) {
+    setupToolHandlers(targetServer = this.server, context = {}) {
         // Handle tool listing
         targetServer.setRequestHandler(ListToolsRequestSchema, async () => {
             return {
@@ -409,7 +513,7 @@ class YahooMailMCPServer {
                     },
                     {
                         name: 'get_attachment',
-                        description: 'Download a specific attachment from an email by UID and partId or filename. Returns base64-encoded content and metadata, subject to a size cap (default 10 MB).',
+                        description: 'Retrieve a specific attachment from an email by UID and partId or filename using minimal tokens. Default mode ("auto") extracts compact plain text for PDFs/text/HTML/JSON/CSV and returns metadata + a short-lived signed download URL for binaries or scanned PDFs (never returning large base64 payloads by default). Use mode="download_url" for the lowest token usage (metadata + signed download link only), or mode="base64" for small raw files (<= 128 KB).',
                         inputSchema: {
                             type: 'object',
                             properties: {
@@ -430,9 +534,19 @@ class YahooMailMCPServer {
                                     type: 'string',
                                     description: 'Filename of the attachment from read_email output (case-insensitive match)'
                                 },
+                                mode: {
+                                    type: 'string',
+                                    enum: ['auto', 'text', 'download_url', 'base64'],
+                                    description: 'Output mode: "auto" (default: extracted text for PDF/text/HTML + signed downloadUrl; metadata + downloadUrl only for binaries), "download_url" (lowest tokens: metadata + signed downloadUrl only), "text" (force text extraction), or "base64" (raw base64, strictly capped at 128 KB).',
+                                    default: 'auto'
+                                },
+                                maxTextChars: {
+                                    type: 'number',
+                                    description: 'Optional max characters for extracted text (default 20,000, max 50,000)'
+                                },
                                 maxSizeBytes: {
                                     type: 'number',
-                                    description: 'Optional maximum attachment size in bytes (capped at server limit, default 10 MB)'
+                                    description: 'Optional max raw byte size for mode="base64" (capped at 128 KB) or server fetch (capped at 10 MB)'
                                 }
                             },
                             required: ['uid']
@@ -780,7 +894,7 @@ class YahooMailMCPServer {
                         return await this.readEmail(args.uids, args.folder);
 
                     case 'get_attachment':
-                        return await this.getAttachment(args);
+                        return await this.getAttachment(args, context);
 
                     case 'search_emails':
                         return await this.searchEmails(args?.query || '', {
@@ -1552,36 +1666,74 @@ class YahooMailMCPServer {
     }
 
     /**
-     * Download a specific attachment from an email by UID and partId or filename.
-     * Returns base64-encoded content and metadata, enforcing a size cap.
+     * Lightweight BODYSTRUCTURE-only lookup for attachment metadata without downloading the full email body.
+     * Returns matching part metadata or null if not found in top-level BODYSTRUCTURE (e.g., nested message/rfc822).
      */
-    async getAttachment(args = {}) {
-        const {
-            uid,
-            folder = 'INBOX',
-            partId = null,
-            filename = null,
-            maxSizeBytes = DEFAULT_MAX_ATTACHMENT_BYTES
-        } = args;
+    async fetchAttachmentMetadataFromStruct({ uid, folder = 'INBOX', partId = null, filename = null }) {
+        const imap = await this.createImapConnection();
 
-        if (uid === undefined || uid === null || typeof uid !== 'number' || !Number.isFinite(uid)) {
-            return {
-                content: [{
-                    type: 'text',
-                    text: 'Error: uid must be a valid number'
-                }]
-            };
-        }
+        return new Promise((resolve, reject) => {
+            imap.openBox(folder, true, (err) => {
+                if (err) {
+                    imap.end();
+                    reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
+                    return;
+                }
 
-        if (!partId && !filename) {
-            return {
-                content: [{
-                    type: 'text',
-                    text: `Error: Must provide either partId or filename to retrieve an attachment for UID ${uid}`
-                }]
-            };
-        }
+                const fetch = imap.fetch([uid], {
+                    struct: true,
+                    size: true
+                });
 
+                let found = false;
+                let attrs = null;
+
+                fetch.on('message', (msg) => {
+                    found = true;
+                    msg.once('attributes', (attributes) => {
+                        attrs = attributes;
+                    });
+                });
+
+                fetch.once('error', (fetchErr) => {
+                    imap.end();
+                    reject(new Error(`Failed to fetch UID ${uid} in "${folder}": ${fetchErr.message}`));
+                });
+
+                fetch.once('end', () => {
+                    imap.end();
+                    if (!found) {
+                        reject(new Error(`Email with UID ${uid} not found in folder "${folder}"`));
+                        return;
+                    }
+
+                    const parts = extractAttachmentParts(attrs?.struct);
+                    let match = null;
+                    if (partId) {
+                        match = parts.find(p => String(p.partId) === String(partId));
+                    }
+                    if (!match && filename) {
+                        const target = String(filename).toLowerCase();
+                        match = parts.find(p => (p.filename || '').toLowerCase() === target);
+                    }
+
+                    resolve(match || null);
+                });
+            });
+        });
+    }
+
+    /**
+     * Fetch and parse an email from IMAP and return the matching attachment buffer + metadata.
+     * Shared by both the get_attachment MCP tool and GET /attachments/download.
+     */
+    async fetchAttachmentPayload({
+        uid,
+        folder = 'INBOX',
+        partId = null,
+        filename = null,
+        maxSizeBytes = DEFAULT_MAX_ATTACHMENT_BYTES
+    }) {
         const effectiveMaxBytes = Math.min(
             Number.isFinite(maxSizeBytes) && maxSizeBytes > 0 ? maxSizeBytes : DEFAULT_MAX_ATTACHMENT_BYTES,
             DEFAULT_MAX_ATTACHMENT_BYTES
@@ -1697,19 +1849,13 @@ class YahooMailMCPServer {
                         }
 
                         resolve({
-                            content: [{
-                                type: 'text',
-                                text: JSON.stringify({
-                                    uid,
-                                    folder,
-                                    partId: match.partId,
-                                    filename: match.filename,
-                                    contentType: match.contentType,
-                                    size: contentBuf.length,
-                                    encoding: 'base64',
-                                    contentBase64: contentBuf.toString('base64')
-                                }, null, 2)
-                            }]
+                            uid,
+                            folder,
+                            partId: match.partId,
+                            filename: match.filename,
+                            contentType: match.contentType,
+                            size: contentBuf.length,
+                            content: contentBuf
                         });
                     } catch (errFinal) {
                         reject(errFinal);
@@ -1719,6 +1865,260 @@ class YahooMailMCPServer {
                 });
             });
         });
+    }
+
+    /**
+     * Retrieve a specific attachment from an email by UID and partId or filename.
+     * Minimizes LLM token usage by:
+     * - Defaulting to compact extracted plain text for PDFs/text/HTML/JSON/CSV
+     * - Returning metadata + short-lived HMAC-signed download URL for binaries or scanned PDFs (no raw base64 by default)
+     * - Supporting mode="download_url" (BODYSTRUCTURE-only fast path, ~80 tokens)
+     * - Strictly capping explicit mode="base64" at DEFAULT_MAX_INLINE_BASE64_BYTES (default 128 KB)
+     */
+    async getAttachment(args = {}, context = {}) {
+        const {
+            uid,
+            folder = 'INBOX',
+            partId = null,
+            filename = null,
+            mode = 'auto',
+            maxTextChars = DEFAULT_MAX_ATTACHMENT_TEXT_CHARS,
+            maxSizeBytes = null
+        } = args;
+
+        if (uid === undefined || uid === null || typeof uid !== 'number' || !Number.isFinite(uid)) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: 'Error: uid must be a valid number'
+                }]
+            };
+        }
+
+        if (!partId && !filename) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: `Error: Must provide either partId or filename to retrieve an attachment for UID ${uid}`
+                }]
+            };
+        }
+
+        const validModes = new Set(['auto', 'text', 'download_url', 'base64']);
+        if (!validModes.has(mode)) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: `Error: Invalid mode "${mode}". Supported modes: auto, text, download_url, base64`
+                }]
+            };
+        }
+
+        const baseUrl = context.baseUrl || this.publicBaseUrl;
+        const makeDownloadFields = (meta) => {
+            const url = this.buildAttachmentDownloadUrl({
+                uid,
+                folder,
+                partId: meta.partId,
+                filename: meta.filename
+            }, baseUrl);
+            return url
+                ? { downloadUrl: url, downloadExpiresInSeconds: DEFAULT_ATTACHMENT_URL_TTL_SECONDS }
+                : {};
+        };
+
+        // Fast path: mode="download_url" checks BODYSTRUCTURE only without downloading the full email body
+        if (mode === 'download_url') {
+            const structMatch = await this.fetchAttachmentMetadataFromStruct({ uid, folder, partId, filename });
+            let meta = structMatch;
+            if (!meta) {
+                const full = await this.fetchAttachmentPayload({ uid, folder, partId, filename });
+                meta = {
+                    partId: full.partId,
+                    filename: full.filename,
+                    contentType: full.contentType,
+                    size: full.size
+                };
+            }
+
+            const downloadFields = makeDownloadFields(meta);
+            const payload = {
+                uid,
+                folder,
+                partId: meta.partId,
+                filename: meta.filename,
+                contentType: meta.contentType,
+                size: meta.size,
+                ...downloadFields,
+                ...(!downloadFields.downloadUrl
+                    ? { note: 'Signed download URL unavailable (requires HTTP mode with OAUTH_CLIENT_SECRET and PUBLIC_BASE_URL).' }
+                    : {})
+            };
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify(payload)
+                }]
+            };
+        }
+
+        // Explicit raw base64 mode: strictly capped at DEFAULT_MAX_INLINE_BASE64_BYTES (default 128 KB)
+        if (mode === 'base64') {
+            const requestedLimit = Number.isFinite(maxSizeBytes) && maxSizeBytes > 0
+                ? maxSizeBytes
+                : DEFAULT_MAX_INLINE_BASE64_BYTES;
+            const effectiveBase64Limit = Math.min(requestedLimit, DEFAULT_MAX_INLINE_BASE64_BYTES);
+
+            const attachment = await this.fetchAttachmentPayload({
+                uid,
+                folder,
+                partId,
+                filename,
+                maxSizeBytes: DEFAULT_MAX_ATTACHMENT_BYTES
+            });
+
+            if (attachment.size > effectiveBase64Limit) {
+                throw new Error(
+                    `Attachment "${attachment.filename}" on UID ${uid} is ${attachment.size} bytes, ` +
+                    `which exceeds the ${effectiveBase64Limit}-byte limit for inline base64. ` +
+                    `Use mode="auto" (for PDF/text extraction) or mode="download_url" to avoid token limit errors.`
+                );
+            }
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                        uid,
+                        folder,
+                        partId: attachment.partId,
+                        filename: attachment.filename,
+                        contentType: attachment.contentType,
+                        size: attachment.size,
+                        encoding: 'base64',
+                        contentBase64: attachment.content.toString('base64')
+                    })
+                }]
+            };
+        }
+
+        // mode === 'auto' or mode === 'text'
+        const attachment = await this.fetchAttachmentPayload({
+            uid,
+            folder,
+            partId,
+            filename,
+            maxSizeBytes: Number.isFinite(maxSizeBytes) && maxSizeBytes > 0
+                ? maxSizeBytes
+                : DEFAULT_MAX_ATTACHMENT_BYTES
+        });
+
+        const downloadFields = makeDownloadFields(attachment);
+        let extracted = null;
+        let extractionError = null;
+
+        try {
+            extracted = await extractAttachmentText(
+                attachment.content,
+                attachment.contentType,
+                attachment.filename,
+                { maxTextChars }
+            );
+        } catch (err) {
+            extractionError = err?.message || String(err);
+        }
+
+        if (extractionError) {
+            const payload = {
+                uid,
+                folder,
+                partId: attachment.partId,
+                filename: attachment.filename,
+                contentType: attachment.contentType,
+                size: attachment.size,
+                extractionError,
+                ...downloadFields,
+                note: 'Text extraction failed; raw base64 omitted to save tokens. Use downloadUrl to retrieve the original file.'
+            };
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify(payload)
+                }]
+            };
+        }
+
+        if (extracted) {
+            if (extracted.kind === 'pdf' && extracted.likelyScanned) {
+                const payload = {
+                    uid,
+                    folder,
+                    partId: attachment.partId,
+                    filename: attachment.filename,
+                    contentType: attachment.contentType,
+                    size: attachment.size,
+                    ...(extracted.pageCount !== null ? { pageCount: extracted.pageCount } : {}),
+                    likelyScanned: true,
+                    ...(extracted.text ? { text: extracted.text } : {}),
+                    ...downloadFields,
+                    note: 'PDF appears to be image-based/scanned (little or no selectable text). Raw base64 omitted to save tokens; use downloadUrl to view the original PDF.'
+                };
+                return {
+                    content: [{
+                        type: 'text',
+                        text: JSON.stringify(payload)
+                    }]
+                };
+            }
+
+            const payload = {
+                uid,
+                folder,
+                partId: attachment.partId,
+                filename: attachment.filename,
+                contentType: attachment.contentType,
+                size: attachment.size,
+                encoding: 'text',
+                ...(extracted.pageCount != null ? { pageCount: extracted.pageCount } : {}),
+                ...(extracted.truncated ? { truncated: true, originalTextLength: extracted.originalTextLength } : {}),
+                text: extracted.text,
+                ...downloadFields
+            };
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify(payload)
+                }]
+            };
+        }
+
+        // Non-text binary attachment
+        if (mode === 'text') {
+            throw new Error(
+                `Attachment "${attachment.filename}" (${attachment.contentType}) is a binary file and cannot be extracted as text. ` +
+                `Use mode="download_url" or mode="base64" (if <= ${DEFAULT_MAX_INLINE_BASE64_BYTES} bytes).`
+            );
+        }
+
+        // mode === 'auto' on binary: return minimal metadata + signed downloadUrl (zero base64 tokens)
+        const payload = {
+            uid,
+            folder,
+            partId: attachment.partId,
+            filename: attachment.filename,
+            contentType: attachment.contentType,
+            size: attachment.size,
+            ...downloadFields,
+            note: `Binary attachment; raw base64 omitted to minimize tokens. Use downloadUrl${attachment.size <= DEFAULT_MAX_INLINE_BASE64_BYTES ? ' or pass mode="base64" for raw bytes' : ''}.`
+        };
+
+        return {
+            content: [{
+                type: 'text',
+                text: JSON.stringify(payload)
+            }]
+        };
     }
 
     /**
@@ -2228,10 +2628,84 @@ class YahooMailMCPServer {
         }
         try {
             const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+            // Domain separation: never accept attachment download tokens as OAuth Bearer tokens
+            if (data.typ === 'attachment_download') {
+                return false;
+            }
             return typeof data.exp === 'number' && data.exp > Math.floor(Date.now() / 1000);
         } catch (e) {
             return false;
         }
+    }
+
+    /**
+     * Create a short-lived, stateless HMAC-signed token for GET /attachments/download.
+     * Uses domain separation (typ: "attachment_download") so it cannot be reused as an OAuth Bearer token.
+     */
+    signAttachmentToken({ uid, folder = 'INBOX', partId = null, filename = null }, ttlSeconds = DEFAULT_ATTACHMENT_URL_TTL_SECONDS) {
+        const secret = process.env.OAUTH_CLIENT_SECRET;
+        if (!secret) {
+            return null;
+        }
+        const payload = Buffer.from(JSON.stringify({
+            typ: 'attachment_download',
+            uid,
+            folder,
+            partId: partId ? String(partId) : null,
+            filename: filename || null,
+            exp: Math.floor(Date.now() / 1000) + ttlSeconds
+        })).toString('base64url');
+        const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+        return `${payload}.${sig}`;
+    }
+
+    /**
+     * Verify a short-lived attachment download token and return its payload, or null if invalid/expired.
+     */
+    verifyAttachmentToken(token) {
+        const secret = process.env.OAUTH_CLIENT_SECRET;
+        if (!secret || !token || typeof token !== 'string' || !token.includes('.')) {
+            return null;
+        }
+        const parts = token.split('.');
+        if (parts.length !== 2) return null;
+        const [payload, sig] = parts;
+        if (!payload || !sig) return null;
+
+        const expectedSig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+        const sigBuf = Buffer.from(sig);
+        const expectedBuf = Buffer.from(expectedSig);
+        if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+            return null;
+        }
+
+        try {
+            const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+            if (data.typ !== 'attachment_download') return null;
+            if (typeof data.exp !== 'number' || data.exp <= Math.floor(Date.now() / 1000)) return null;
+            if (typeof data.uid !== 'number' || !Number.isFinite(data.uid)) return null;
+            if (!data.partId && !data.filename) return null;
+            return {
+                uid: data.uid,
+                folder: typeof data.folder === 'string' && data.folder ? data.folder : 'INBOX',
+                partId: data.partId ? String(data.partId) : null,
+                filename: typeof data.filename === 'string' ? data.filename : null,
+                exp: data.exp
+            };
+        } catch (e) {
+            return null;
+        }
+    }
+
+    /**
+     * Build a signed /attachments/download URL when both baseUrl and OAUTH_CLIENT_SECRET are available.
+     */
+    buildAttachmentDownloadUrl({ uid, folder = 'INBOX', partId = null, filename = null }, baseUrl = this.publicBaseUrl) {
+        const resolvedBase = (baseUrl || process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+        if (!resolvedBase) return null;
+        const token = this.signAttachmentToken({ uid, folder, partId, filename });
+        if (!token) return null;
+        return `${resolvedBase}/attachments/download?token=${encodeURIComponent(token)}`;
     }
 
     setupErrorHandling() {
@@ -2312,12 +2786,13 @@ class YahooMailMCPServer {
 
         // Authentication middleware for MCP endpoints
         const authenticateMCP = (req, res, next) => {
-            // Skip auth for health check, OAuth endpoints, and discovery endpoints
+            // Skip Bearer auth for health check, OAuth endpoints, discovery endpoints, and self-authenticated attachment downloads
             if (req.path === '/health' ||
                 req.path === '/' ||
                 req.path.startsWith('/.well-known/') ||
                 req.path === '/register' ||
-                req.path.startsWith('/oauth/')) {
+                req.path.startsWith('/oauth/') ||
+                req.path === '/attachments/download') {
                 return next();
             }
 
@@ -2632,10 +3107,71 @@ class YahooMailMCPServer {
             });
         });
 
+        const resolveRequestBaseUrl = (req) => {
+            if (process.env.PUBLIC_BASE_URL) {
+                return process.env.PUBLIC_BASE_URL.replace(/\/+$/, '');
+            }
+            const host = req.get('host');
+            if (!host) return null;
+            const forwardedProto = req.headers['x-forwarded-proto'];
+            const proto = typeof forwardedProto === 'string' && forwardedProto.trim()
+                ? forwardedProto.split(',')[0].trim()
+                : (host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
+            return `${proto}://${host}`;
+        };
+
+        // Short-lived HMAC-signed attachment download endpoint (avoids base64 token bloat in LLM context)
+        app.get('/attachments/download', async (req, res) => {
+            if (!process.env.OAUTH_CLIENT_SECRET) {
+                return res.status(503).json({
+                    error: 'service_unavailable',
+                    error_description: 'Signed attachment downloads require OAUTH_CLIENT_SECRET to be configured'
+                });
+            }
+
+            const token = typeof req.query?.token === 'string' ? req.query.token : '';
+            const claims = this.verifyAttachmentToken(token);
+            if (!claims) {
+                return res.status(401).json({
+                    error: 'invalid_token',
+                    error_description: 'Attachment download link is invalid or has expired'
+                });
+            }
+
+            try {
+                const attachment = await this.fetchAttachmentPayload({
+                    uid: claims.uid,
+                    folder: claims.folder,
+                    partId: claims.partId,
+                    filename: claims.filename,
+                    maxSizeBytes: DEFAULT_MAX_ATTACHMENT_BYTES
+                });
+
+                const safeFilename = String(attachment.filename || 'attachment')
+                    .replace(/[\r\n"\\/]/g, '_')
+                    .trim() || 'attachment';
+
+                res.setHeader('Content-Type', attachment.contentType || 'application/octet-stream');
+                res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
+                res.setHeader('Content-Length', String(attachment.size));
+                res.setHeader('Cache-Control', 'private, no-store');
+                res.setHeader('X-Content-Type-Options', 'nosniff');
+                return res.status(200).send(attachment.content);
+            } catch (error) {
+                console.error('[Attachments] Download failed:', error.message);
+                const status = /not found/i.test(error.message) ? 404 : 500;
+                return res.status(status).json({
+                    error: status === 404 ? 'not_found' : 'download_failed',
+                    error_description: error.message
+                });
+            }
+        });
+
         // Streamable HTTP endpoint for MCP (recommended for Gemini and Claude)
         app.post('/mcp', async (req, res) => {
             try {
-                const mcpServer = this.createMcpServer();
+                const baseUrl = resolveRequestBaseUrl(req);
+                const mcpServer = this.createMcpServer({ baseUrl });
                 const transport = new StreamableHTTPServerTransport({
                     sessionIdGenerator: undefined
                 });
@@ -2690,6 +3226,11 @@ class YahooMailMCPServer {
                 console.error('[SSE] New connection established from:', req.ip);
                 console.error('[SSE] Origin:', req.headers.origin);
                 console.error('[SSE] User-Agent:', req.headers['user-agent']);
+
+                const baseUrl = resolveRequestBaseUrl(req);
+                if (baseUrl && !this.publicBaseUrl) {
+                    this.publicBaseUrl = baseUrl;
+                }
 
                 const transport = new SSEServerTransport('/mcp/message', res);
 
