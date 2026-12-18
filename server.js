@@ -541,6 +541,13 @@ class YahooMailMCPServer {
             ? process.env.PUBLIC_BASE_URL.replace(/\/+$/, '')
             : null;
 
+        // Serialized IMAP queue + reusable connection to avoid Yahoo "LOGIN Rate limit hit."
+        this._imapQueue = Promise.resolve();
+        this._imapConn = null;
+        this._imapConnFactory = null;
+        this._imapIdleTimer = null;
+        this._imapIdleTimeoutMs = parseInt(process.env.IMAP_IDLE_TIMEOUT_MS || '45000', 10);
+
         this.server = this.createMcpServer();
         this.setupErrorHandling();
     }
@@ -552,7 +559,7 @@ class YahooMailMCPServer {
         const server = new Server(
             {
                 name: 'yahoo-mail-mcp',
-                version: '3.2.0',
+                version: '3.2.1',
             },
             {
                 capabilities: {
@@ -1147,20 +1154,26 @@ class YahooMailMCPServer {
                 reject(new Error('Connection timed out. Service may have been sleeping (Render spindown). Please try again.'));
             }, 35000);
 
-            imap.once('ready', () => {
+            const onReady = () => {
                 clearTimeout(connectionTimeout);
+                imap.removeListener('error', onInitialError);
                 resolve(imap);
-            });
+            };
 
-            imap.once('error', (err) => {
+            const onInitialError = (err) => {
                 clearTimeout(connectionTimeout);
+                imap.removeListener('ready', onReady);
                 console.error('[IMAP] Connection error:', err.message);
 
                 // Provide enhanced error messages based on error type
                 let errorMessage = err.message;
 
+                // Yahoo LOGIN rate limit errors
+                if (/rate\s*limit/i.test(err.message)) {
+                    errorMessage = `Yahoo IMAP rate limit hit: ${err.message}. Wait a moment and retry; batch operations (multiple UIDs per call) avoid repeated logins.`;
+                }
                 // Authentication errors
-                if (err.message.includes('Invalid credentials') ||
+                else if (err.message.includes('Invalid credentials') ||
                     err.message.includes('authentication failed') ||
                     err.message.includes('AUTHENTICATIONFAILED')) {
                     errorMessage = `Authentication failed: ${err.message}. Please check Yahoo Mail app password. Regenerate at https://login.yahoo.com/account/security`;
@@ -1179,10 +1192,200 @@ class YahooMailMCPServer {
                 }
 
                 reject(new Error(errorMessage));
-            });
+            };
+
+            imap.once('ready', onReady);
+            imap.once('error', onInitialError);
 
             imap.connect();
         });
+    }
+
+    /**
+     * Check whether an IMAP connection object supports event-based reuse and is currently authenticated.
+     */
+    isImapConnectionReusable(conn) {
+        return Boolean(conn && typeof conn.on === 'function' && conn.state === 'authenticated');
+    }
+
+    /**
+     * Detect transient socket/connection errors where discarding and reconnecting is appropriate.
+     */
+    isImapConnectionError(err) {
+        const msg = String(err?.message || '').toLowerCase();
+        return (
+            msg.includes('not authenticated') ||
+            msg.includes('connection ended') ||
+            msg.includes('connection closed') ||
+            msg.includes('socket') ||
+            msg.includes('econnreset') ||
+            msg.includes('epipe') ||
+            msg.includes('etimedout') ||
+            msg.includes('timed out') ||
+            msg.includes('broken pipe') ||
+            msg.includes('unexpectedly closed') ||
+            msg.includes('bye')
+        );
+    }
+
+    /**
+     * Close and clear any cached reusable IMAP connection.
+     */
+    closeImapConnection() {
+        if (this._imapIdleTimer) {
+            clearTimeout(this._imapIdleTimer);
+            this._imapIdleTimer = null;
+        }
+        const conn = this._imapConn;
+        this._imapConn = null;
+        this._imapConnFactory = null;
+        if (conn) {
+            try {
+                conn.end();
+            } catch {
+                // Ignore errors while closing stale socket
+            }
+        }
+    }
+
+    /**
+     * Schedule automatic closure of an idle pooled IMAP connection so sockets don't linger.
+     */
+    scheduleImapIdleClose() {
+        if (this._imapIdleTimer) {
+            clearTimeout(this._imapIdleTimer);
+            this._imapIdleTimer = null;
+        }
+        if (this._imapConn && this._imapIdleTimeoutMs > 0) {
+            this._imapIdleTimer = setTimeout(() => {
+                this._imapIdleTimer = null;
+                this.closeImapConnection();
+            }, this._imapIdleTimeoutMs);
+            if (typeof this._imapIdleTimer.unref === 'function') {
+                this._imapIdleTimer.unref();
+            }
+        }
+    }
+
+    /**
+     * Attach lifecycle listeners to a newly created reusable IMAP connection.
+     */
+    _trackReusableImapConnection(conn, factory) {
+        this._imapConn = conn;
+        this._imapConnFactory = factory;
+        const invalidate = () => {
+            if (this._imapConn === conn) {
+                this._imapConn = null;
+                this._imapConnFactory = null;
+                if (this._imapIdleTimer) {
+                    clearTimeout(this._imapIdleTimer);
+                    this._imapIdleTimer = null;
+                }
+            }
+        };
+        conn.once('end', invalidate);
+        conn.once('close', invalidate);
+        conn.once('error', (err) => {
+            console.error('[IMAP] Pooled connection error:', err?.message || err);
+            invalidate();
+        });
+    }
+
+    /**
+     * Execute an IMAP operation through a FIFO mutex queue while reusing a single authenticated
+     * IMAP connection across consecutive/concurrent tool calls. Prevents Yahoo's
+     * "LOGIN Rate limit hit." error when tools are invoked in parallel.
+     */
+    async withImap(operation) {
+        const execute = async () => {
+            if (this._imapIdleTimer) {
+                clearTimeout(this._imapIdleTimer);
+                this._imapIdleTimer = null;
+            }
+
+            // Invalidate cached connection if createImapConnection was replaced (e.g. in tests)
+            if (this._imapConn && this._imapConnFactory !== this.createImapConnection) {
+                this.closeImapConnection();
+            }
+
+            let reused = false;
+            let imap = null;
+
+            if (this.isImapConnectionReusable(this._imapConn)) {
+                imap = this._imapConn;
+                reused = true;
+            } else {
+                this.closeImapConnection();
+                const factory = this.createImapConnection;
+                imap = await this.createImapConnection();
+                if (this.isImapConnectionReusable(imap)) {
+                    this._trackReusableImapConnection(imap, factory);
+                }
+            }
+
+            try {
+                const result = await operation(imap);
+                if (this.isImapConnectionReusable(imap)) {
+                    this.scheduleImapIdleClose();
+                } else {
+                    try { imap.end?.(); } catch {}
+                    if (this._imapConn === imap) {
+                        this._imapConn = null;
+                        this._imapConnFactory = null;
+                    }
+                }
+                return result;
+            } catch (err) {
+                const isConnErr = this.isImapConnectionError(err) || !this.isImapConnectionReusable(imap);
+                if (isConnErr) {
+                    if (this._imapConn === imap) {
+                        this.closeImapConnection();
+                    } else {
+                        try { imap.end?.(); } catch {}
+                    }
+                } else {
+                    this.scheduleImapIdleClose();
+                }
+
+                // If a reused pooled connection went stale, transparently reconnect and retry once
+                if (reused && isConnErr) {
+                    const factory = this.createImapConnection;
+                    const freshImap = await this.createImapConnection();
+                    if (this.isImapConnectionReusable(freshImap)) {
+                        this._trackReusableImapConnection(freshImap, factory);
+                    }
+                    try {
+                        const retryResult = await operation(freshImap);
+                        if (this.isImapConnectionReusable(freshImap)) {
+                            this.scheduleImapIdleClose();
+                        } else {
+                            try { freshImap.end?.(); } catch {}
+                            if (this._imapConn === freshImap) {
+                                this._imapConn = null;
+                                this._imapConnFactory = null;
+                            }
+                        }
+                        return retryResult;
+                    } catch (retryErr) {
+                        if (this._imapConn === freshImap && (this.isImapConnectionError(retryErr) || !this.isImapConnectionReusable(freshImap))) {
+                            this.closeImapConnection();
+                        } else if (!this.isImapConnectionReusable(freshImap)) {
+                            try { freshImap.end?.(); } catch {}
+                        } else {
+                            this.scheduleImapIdleClose();
+                        }
+                        throw retryErr;
+                    }
+                }
+
+                throw err;
+            }
+        };
+
+        const next = this._imapQueue.then(execute, execute);
+        // Ensure a failure in one queued operation never poisons subsequent queued operations
+        this._imapQueue = next.catch(() => {});
+        return next;
     }
 
     /**
@@ -1218,12 +1421,9 @@ class YahooMailMCPServer {
             };
         }
 
-        const imap = await this.createImapConnection();
-
-        return new Promise((resolve, reject) => {
+        return this.withImap((imap) => new Promise((resolve, reject) => {
             imap.openBox(folder, true, (err, box) => {
                 if (err) {
-                    imap.end();
                     reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
                     return;
                 }
@@ -1231,7 +1431,6 @@ class YahooMailMCPServer {
                 const total = box.messages.total;
 
                 if (total === 0) {
-                    imap.end();
                     resolve({
                         content: [{
                             type: 'text',
@@ -1252,7 +1451,6 @@ class YahooMailMCPServer {
                 const endSeq = Math.max(1, total - offset);
 
                 if (startSeq > endSeq) {
-                    imap.end();
                     resolve({
                         content: [{
                             type: 'text',
@@ -1309,13 +1507,10 @@ class YahooMailMCPServer {
                 });
 
                 fetch.once('error', (err) => {
-                    imap.end();
                     reject(err);
                 });
 
                 fetch.once('end', () => {
-                    imap.end();
-
                     // Sort by sequence number (newest first) and omit internal _seqno to save tokens
                     emails.sort((a, b) => b._seqno - a._seqno);
                     const compactEmails = emails.map(({ _seqno, ...item }) => item);
@@ -1333,7 +1528,7 @@ class YahooMailMCPServer {
                     });
                 });
             });
-        });
+        }));
     }
 
     /**
@@ -1393,12 +1588,9 @@ class YahooMailMCPServer {
             };
         }
 
-        const imap = await this.createImapConnection();
-
-        return new Promise((resolve, reject) => {
+        return this.withImap((imap) => new Promise((resolve, reject) => {
             imap.openBox(folder, true, (err) => {
                 if (err) {
-                    imap.end();
                     reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
                     return;
                 }
@@ -1433,7 +1625,6 @@ class YahooMailMCPServer {
                             criteria.push(['SINCE', fromDate]);
                         }
                     } catch (e) {
-                        imap.end();
                         reject(new Error(`Invalid dateFrom format: ${dateFrom}. Use ISO 8601 format.`));
                         return;
                     }
@@ -1446,7 +1637,6 @@ class YahooMailMCPServer {
                             criteria.push(['BEFORE', toDate]);
                         }
                     } catch (e) {
-                        imap.end();
                         reject(new Error(`Invalid dateTo format: ${dateTo}. Use ISO 8601 format.`));
                         return;
                     }
@@ -1468,13 +1658,11 @@ class YahooMailMCPServer {
                 // CRITICAL: imap.search() returns UIDs by default (NOT sequence numbers)
                 imap.search(criteria, (err, results) => {
                     if (err) {
-                        imap.end();
                         reject(err);
                         return;
                     }
 
                     if (!results || results.length === 0) {
-                        imap.end();
                         resolve({
                             content: [{
                                 type: 'text',
@@ -1495,7 +1683,6 @@ class YahooMailMCPServer {
                     const limitedResults = results.slice(startIdx, endIdx);
 
                     if (limitedResults.length === 0) {
-                        imap.end();
                         resolve({
                             content: [{
                                 type: 'text',
@@ -1550,13 +1737,10 @@ class YahooMailMCPServer {
                     });
 
                     fetch.once('error', (err) => {
-                        imap.end();
                         reject(err);
                     });
 
                     fetch.once('end', () => {
-                        imap.end();
-
                         // Sort by UID (newest first)
                         emails.sort((a, b) => b.uid - a.uid);
 
@@ -1574,15 +1758,17 @@ class YahooMailMCPServer {
                     });
                 });
             });
-        });
+        }));
     }
 
     /**
      * Helper method for batch email modification operations using UIDs.
-     * Issues a single batched IMAP command for all UIDs first, falling back to per-UID execution
-     * only if the batch command fails (so partial failures are still reported accurately).
+     * Always passes UID arrays (never comma-joined strings, which node-imap's validateUIDList
+     * silently truncates via parseInt to the first UID). Runs inside a single serialized IMAP
+     * session, chunks large batches, falls back to sequential per-UID execution on errors,
+     * and optionally verifies that moved/deleted UIDs actually left the source folder.
      */
-    async modifyEmails(uids, operation, operationName, folder = 'INBOX') {
+    async modifyEmails(uids, operation, operationName, folder = 'INBOX', options = {}) {
         // Validate input
         const validationError = this.validateUIDs(uids);
         if (validationError) {
@@ -1594,83 +1780,152 @@ class YahooMailMCPServer {
             };
         }
 
-        const imap = await this.createImapConnection();
+        const uniqueUids = [...new Set(uids)];
+        const verifyRemoved = Boolean(options.verifyRemoved);
+        const batchSize = Number.isInteger(options.batchSize) && options.batchSize > 0
+            ? options.batchSize
+            : 50;
 
-        return new Promise((resolve, reject) => {
-            imap.openBox(folder, false, (err) => {  // false = read-write mode
-                if (err) {
-                    imap.end();
-                    reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
-                    return;
-                }
-
-                // Fast path: execute all UIDs in a single IMAP round-trip
-                const batchSource = uids.join(',');
-                operation(imap, batchSource, (batchErr) => {
-                    if (!batchErr) {
-                        imap.end();
-                        resolve({
-                            content: [{
-                                type: 'text',
-                                text: `Successfully ${operationName} ${uids.length} email(s) with UIDs: ${uids.join(', ')}`
-                            }]
-                        });
+        const searchExistingUids = async (imap, candidateUids) => {
+            if (typeof imap.search !== 'function' || candidateUids.length === 0) {
+                return null;
+            }
+            return new Promise((resolve) => {
+                imap.search([['UID', ...candidateUids]], (searchErr, results) => {
+                    if (searchErr) {
+                        console.error(`[IMAP] UID existence check failed in "${folder}":`, searchErr.message);
+                        resolve(null);
                         return;
                     }
-
-                    // If only 1 UID was requested, no need for fallback
-                    if (uids.length === 1) {
-                        imap.end();
-                        reject(new Error(`Failed to ${operationName} 1 email(s). UIDs may not exist: ${uids[0]}`));
-                        return;
-                    }
-
-                    // Fallback: process each UID individually to report partial success/failure
-                    const successfulUIDs = [];
-                    const failedUIDs = [];
-                    let processedCount = 0;
-
-                    const processNextUID = () => {
-                        if (processedCount >= uids.length) {
-                            imap.end();
-
-                            if (failedUIDs.length === uids.length) {
-                                reject(new Error(`Failed to ${operationName} ${failedUIDs.length} email(s). UIDs may not exist: ${failedUIDs.join(', ')}`));
-                            } else if (successfulUIDs.length > 0) {
-                                const message = failedUIDs.length > 0
-                                    ? `Successfully ${operationName} ${successfulUIDs.length} of ${uids.length} email(s). ` +
-                                      `Successful: ${successfulUIDs.join(', ')}. Failed: ${failedUIDs.join(', ')}`
-                                    : `Successfully ${operationName} ${successfulUIDs.length} email(s) with UIDs: ${successfulUIDs.join(', ')}`;
-
-                                resolve({
-                                    content: [{
-                                        type: 'text',
-                                        text: message
-                                    }]
-                                });
-                            } else {
-                                reject(new Error(`Failed to ${operationName} any emails`));
-                            }
-                            return;
-                        }
-
-                        const uid = uids[processedCount];
-                        processedCount++;
-
-                        operation(imap, uid.toString(), (singleErr) => {
-                            if (singleErr) {
-                                console.error(`[UID ${uid}] Failed to ${operationName}:`, singleErr.message);
-                                failedUIDs.push(uid);
-                            } else {
-                                successfulUIDs.push(uid);
-                            }
-                            processNextUID();
-                        });
-                    };
-
-                    processNextUID();
+                    const foundSet = new Set(
+                        (results || [])
+                            .map(u => Number(u))
+                            .filter(n => Number.isInteger(n) && n > 0)
+                    );
+                    resolve(foundSet);
                 });
             });
+        };
+
+        const runOperation = (imap, sourceUids) => new Promise((resolve, reject) => {
+            // Pass a fresh array of integer UIDs so node-imap's validateUIDList validates every UID
+            operation(imap, [...sourceUids], (opErr) => {
+                if (opErr) reject(opErr);
+                else resolve();
+            });
+        });
+
+        return this.withImap(async (imap) => {
+            await new Promise((resolve, reject) => {
+                imap.openBox(folder, false, (err) => {  // false = read-write mode
+                    if (err) reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
+                    else resolve();
+                });
+            });
+
+            // Pre-check which requested UIDs actually exist in the source folder so we never
+            // falsely report non-existent UIDs as succeeded (IMAP UID MOVE/STORE ignores missing UIDs).
+            let targetUids = uniqueUids;
+            const missingUids = [];
+            const existingBefore = await searchExistingUids(imap, uniqueUids);
+            if (existingBefore !== null) {
+                targetUids = [];
+                for (const uid of uniqueUids) {
+                    if (existingBefore.has(uid)) targetUids.push(uid);
+                    else missingUids.push(uid);
+                }
+                if (targetUids.length === 0) {
+                    throw new Error(`Failed to ${operationName} ${uniqueUids.length} email(s). UIDs may not exist in "${folder}": ${uniqueUids.join(', ')}`);
+                }
+            }
+
+            const batchSucceededUids = [];
+            const failedUids = [];
+
+            // Execute in chunks over the single open mailbox session
+            for (let i = 0; i < targetUids.length; i += batchSize) {
+                const chunk = targetUids.slice(i, i + batchSize);
+                try {
+                    await runOperation(imap, chunk);
+                    batchSucceededUids.push(...chunk);
+                } catch (batchErr) {
+                    if (chunk.length === 1) {
+                        console.error(`[UID ${chunk[0]}] Failed to ${operationName}:`, batchErr.message);
+                        failedUids.push(chunk[0]);
+                        continue;
+                    }
+
+                    // Fallback: process each UID in this chunk individually to report partial success/failure
+                    for (const uid of chunk) {
+                        try {
+                            await runOperation(imap, [uid]);
+                            batchSucceededUids.push(uid);
+                        } catch (singleErr) {
+                            console.error(`[UID ${uid}] Failed to ${operationName}:`, singleErr.message);
+                            failedUids.push(uid);
+                        }
+                    }
+                }
+            }
+
+            let successfulUids = batchSucceededUids;
+
+            // For move/delete/archive to a different folder, verify all moved UIDs actually left
+            // the source folder. If the server silently skipped any UIDs in a multi-UID move,
+            // retry those remaining UIDs sequentially inside the same open mailbox and re-verify.
+            if (verifyRemoved && batchSucceededUids.length > 0) {
+                const stillPresent = await searchExistingUids(imap, batchSucceededUids);
+                if (stillPresent !== null && stillPresent.size > 0) {
+                    const remaining = batchSucceededUids.filter(u => stillPresent.has(u));
+                    const verifiedMoved = batchSucceededUids.filter(u => !stillPresent.has(u));
+                    const retryCandidates = [];
+
+                    for (const uid of remaining) {
+                        try {
+                            await runOperation(imap, [uid]);
+                            retryCandidates.push(uid);
+                        } catch (retryErr) {
+                            console.error(`[UID ${uid}] Sequential retry failed to ${operationName}:`, retryErr.message);
+                            failedUids.push(uid);
+                        }
+                    }
+
+                    if (retryCandidates.length > 0) {
+                        const afterRetryPresent = await searchExistingUids(imap, retryCandidates);
+                        if (afterRetryPresent !== null) {
+                            for (const uid of retryCandidates) {
+                                if (afterRetryPresent.has(uid)) {
+                                    failedUids.push(uid);
+                                } else {
+                                    verifiedMoved.push(uid);
+                                }
+                            }
+                        } else {
+                            verifiedMoved.push(...retryCandidates);
+                        }
+                    }
+
+                    successfulUids = verifiedMoved;
+                }
+            }
+
+            const allFailedUids = [...missingUids, ...failedUids];
+
+            if (successfulUids.length === 0) {
+                throw new Error(`Failed to ${operationName} ${allFailedUids.length} email(s). UIDs may not exist: ${allFailedUids.join(', ')}`);
+            }
+
+            const message = allFailedUids.length > 0
+                ? `Successfully ${operationName} ${successfulUids.length} of ${uniqueUids.length} email(s). ` +
+                  `Successful: ${successfulUids.join(', ')}. Failed: ${allFailedUids.join(', ')}`
+                : `Successfully ${operationName} ${successfulUids.length} email(s) with UIDs: ${successfulUids.join(', ')}`;
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: message
+                }]
+            };
         });
     }
 
@@ -1697,9 +1952,7 @@ class YahooMailMCPServer {
             ? Math.min(requestedMax, MAX_BODY_CHARS_CAP)
             : DEFAULT_MAX_BODY_CHARS;
 
-        const imap = await this.createImapConnection();
-
-        try {
+        return this.withImap(async (imap) => {
             await new Promise((resolve, reject) => {
                 imap.openBox(folder, true, (err) => {
                     if (err) reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
@@ -1710,7 +1963,7 @@ class YahooMailMCPServer {
             // Phase 1: Lightweight BODYSTRUCTURE + size inspection
             const metaEntries = await new Promise((resolve, reject) => {
                 const entries = [];
-                const fetch = imap.fetch(uids.join(','), {
+                const fetch = imap.fetch([...uids], {
                     struct: true,
                     size: true
                 });
@@ -1864,7 +2117,7 @@ class YahooMailMCPServer {
             // Phase 2b: Full RFC822 fetch + simpleParser for smaller emails / nested message/rfc822
             if (fullUids.length > 0) {
                 await new Promise((resolve, reject) => {
-                    const fetch = imap.fetch(fullUids.join(','), {
+                    const fetch = imap.fetch([...fullUids], {
                         bodies: '',
                         struct: true,
                         size: true
@@ -1996,9 +2249,7 @@ class YahooMailMCPServer {
                     text: emailContent
                 }]
             };
-        } finally {
-            imap.end();
-        }
+        });
     }
 
     /**
@@ -2006,12 +2257,9 @@ class YahooMailMCPServer {
      * Returns matching part metadata or null if not found in top-level BODYSTRUCTURE (e.g., nested message/rfc822).
      */
     async fetchAttachmentMetadataFromStruct({ uid, folder = 'INBOX', partId = null, filename = null }) {
-        const imap = await this.createImapConnection();
-
-        return new Promise((resolve, reject) => {
+        return this.withImap((imap) => new Promise((resolve, reject) => {
             imap.openBox(folder, true, (err) => {
                 if (err) {
-                    imap.end();
                     reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
                     return;
                 }
@@ -2032,12 +2280,10 @@ class YahooMailMCPServer {
                 });
 
                 fetch.once('error', (fetchErr) => {
-                    imap.end();
                     reject(new Error(`Failed to fetch UID ${uid} in "${folder}": ${fetchErr.message}`));
                 });
 
                 fetch.once('end', () => {
-                    imap.end();
                     if (!found) {
                         reject(new Error(`Email with UID ${uid} not found in folder "${folder}"`));
                         return;
@@ -2056,7 +2302,7 @@ class YahooMailMCPServer {
                     resolve(match || null);
                 });
             });
-        });
+        }));
     }
 
     /**
@@ -2075,12 +2321,9 @@ class YahooMailMCPServer {
             DEFAULT_MAX_ATTACHMENT_BYTES
         );
 
-        const imap = await this.createImapConnection();
-
-        return new Promise((resolve, reject) => {
+        return this.withImap((imap) => new Promise((resolve, reject) => {
             imap.openBox(folder, true, (err) => {
                 if (err) {
-                    imap.end();
                     reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
                     return;
                 }
@@ -2131,7 +2374,6 @@ class YahooMailMCPServer {
                 });
 
                 fetch.once('error', (fetchErr) => {
-                    imap.end();
                     reject(new Error(`Failed to fetch UID ${uid} in "${folder}": ${fetchErr.message}`));
                 });
 
@@ -2195,12 +2437,10 @@ class YahooMailMCPServer {
                         });
                     } catch (errFinal) {
                         reject(errFinal);
-                    } finally {
-                        imap.end();
                     }
                 });
             });
-        });
+        }));
     }
 
     /**
@@ -2513,7 +2753,8 @@ class YahooMailMCPServer {
             uids,
             (imap, source, callback) => imap.move(source, 'Trash', callback),  // NO .seq
             'moved to Trash',
-            folder
+            folder,
+            { verifyRemoved: String(folder).toLowerCase() !== 'trash' }
         );
     }
 
@@ -2525,7 +2766,8 @@ class YahooMailMCPServer {
             uids,
             (imap, source, callback) => imap.move(source, 'Archive', callback),  // NO .seq
             'archived',
-            folder
+            folder,
+            { verifyRemoved: String(folder).toLowerCase() !== 'archive' }
         );
     }
 
@@ -2537,7 +2779,8 @@ class YahooMailMCPServer {
             uids,
             (imap, source, callback) => imap.move(source, folderName, callback),  // NO .seq
             `moved to ${folderName}`,
-            sourceFolder
+            sourceFolder,
+            { verifyRemoved: String(sourceFolder).toLowerCase() !== String(folderName || '').toLowerCase() }
         );
     }
 
@@ -2611,12 +2854,8 @@ class YahooMailMCPServer {
      * List all available IMAP folders
      */
     async listFolders() {
-        const imap = await this.createImapConnection();
-
-        return new Promise((resolve, reject) => {
+        return this.withImap((imap) => new Promise((resolve, reject) => {
             imap.getBoxes((err, boxes) => {
-                imap.end();
-
                 if (err) {
                     reject(new Error(`Failed to retrieve folders: ${err.message}`));
                     return;
@@ -2634,7 +2873,7 @@ class YahooMailMCPServer {
                     }]
                 });
             });
-        });
+        }));
     }
 
     /**
@@ -2645,11 +2884,8 @@ class YahooMailMCPServer {
             throw new Error('folderName is required');
         }
         const trimmed = folderName.trim();
-        const imap = await this.createImapConnection();
-
-        return new Promise((resolve, reject) => {
+        return this.withImap((imap) => new Promise((resolve, reject) => {
             imap.addBox(trimmed, (err) => {
-                imap.end();
                 if (err) {
                     reject(new Error(`Failed to create folder "${trimmed}": ${err.message}`));
                     return;
@@ -2664,7 +2900,7 @@ class YahooMailMCPServer {
                     }]
                 });
             });
-        });
+        }));
     }
 
     /**
@@ -2690,12 +2926,9 @@ class YahooMailMCPServer {
      * Fetches headers only (avoids downloading multi-MB attachments just to build a reply).
      */
     async getReplyContext(uid, folder = 'INBOX') {
-        const imap = await this.createImapConnection();
-
-        return new Promise((resolve, reject) => {
+        return this.withImap((imap) => new Promise((resolve, reject) => {
             imap.openBox(folder, true, (err) => {
                 if (err) {
-                    imap.end();
                     reject(new Error(`Failed to open folder ${folder}: ${err.message}`));
                     return;
                 }
@@ -2773,7 +3006,6 @@ class YahooMailMCPServer {
                 });
 
                 fetch.once('error', (fetchErr) => {
-                    imap.end();
                     reject(new Error(`Failed to fetch email UID ${uid}: ${fetchErr.message}`));
                 });
 
@@ -2787,12 +3019,10 @@ class YahooMailMCPServer {
                         resolve(ctx);
                     } catch (errFinal) {
                         reject(errFinal);
-                    } finally {
-                        imap.end();
                     }
                 });
             });
-        });
+        }));
     }
 
     /**
@@ -2855,11 +3085,8 @@ class YahooMailMCPServer {
             });
         });
 
-        const imap = await this.createImapConnection();
-
-        return new Promise((resolve, reject) => {
+        return this.withImap((imap) => new Promise((resolve, reject) => {
             imap.append(rawMessage, { mailbox: 'Draft', flags: ['\\Draft'] }, (err) => {
-                imap.end();
                 if (err) {
                     reject(new Error(`Failed to save draft: ${err.message}`));
                     return;
@@ -2878,7 +3105,7 @@ class YahooMailMCPServer {
                     }]
                 });
             });
-        });
+        }));
     }
 
     /**
@@ -3093,6 +3320,7 @@ class YahooMailMCPServer {
         };
 
         process.on('SIGINT', async () => {
+            this.closeImapConnection();
             await this.server.close();
             process.exit(0);
         });
@@ -3489,7 +3717,7 @@ class YahooMailMCPServer {
             res.json({
                 status: 'ok',
                 service: 'yahoo-mail-mcp',
-                version: '3.2.0',
+                version: '3.2.1',
                 timestamp: new Date().toISOString(),
                 environment: {
                     nodeVersion: process.version,
@@ -3694,7 +3922,7 @@ class YahooMailMCPServer {
         app.get('/', (req, res) => {
             res.json({
                 name: 'Yahoo Mail MCP Server',
-                version: '3.2.0',
+                version: '3.2.1',
                 description: 'MCP server for Yahoo Mail access via IMAP',
                 endpoints: {
                     health: '/health',

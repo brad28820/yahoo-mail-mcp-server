@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import Imap from 'imap';
 import {
     YahooMailMCPServer,
     htmlToText,
@@ -786,10 +787,10 @@ test('readEmails selectively fetches only HEADER + text/HTML parts for emails wi
     assert.match(text, /\[Part 2\] annual-report\.pdf \(application\/pdf, 3145728 bytes\)/);
 });
 
-test('modifyEmails batches all UIDs in one IMAP call and falls back per-UID on batch error', async () => {
+test('modifyEmails passes UID arrays (never comma-joined strings) and falls back per-UID on batch error', async () => {
     const server = new YahooMailMCPServer();
 
-    // 1. Batch success -> single IMAP operation call
+    // 1. Batch success -> single IMAP operation call with an Array of integer UIDs
     const batchCalls = [];
     server.createImapConnection = async () => ({
         openBox: (f, ro, cb) => process.nextTick(() => cb(null, {})),
@@ -802,7 +803,8 @@ test('modifyEmails batches all UIDs in one IMAP call and falls back per-UID on b
 
     const okRes = await server.markAsRead([101, 102, 103], 'INBOX');
     assert.equal(batchCalls.length, 1);
-    assert.equal(batchCalls[0].source, '101,102,103');
+    assert.ok(Array.isArray(batchCalls[0].source), 'source must be an Array so node-imap validateUIDList does not truncate via parseInt');
+    assert.deepEqual(batchCalls[0].source, [101, 102, 103]);
     assert.match(okRes.content[0].text, /Successfully marked as read 3 email\(s\)/);
 
     // 2. Batch error -> falls back to individual UIDs and reports partial success
@@ -812,7 +814,7 @@ test('modifyEmails batches all UIDs in one IMAP call and falls back per-UID on b
         addFlags: (source, flag, cb) => {
             fallbackCalls.push(source);
             process.nextTick(() => {
-                if (source.includes(',') || source === '202') cb(new Error('UID not found'));
+                if (source.length > 1 || source[0] === 202) cb(new Error('UID not found'));
                 else cb(null);
             });
         },
@@ -820,9 +822,131 @@ test('modifyEmails batches all UIDs in one IMAP call and falls back per-UID on b
     });
 
     const partialRes = await server.markAsRead([201, 202, 203], 'INBOX');
-    assert.deepEqual(fallbackCalls, ['201,202,203', '201', '202', '203']);
+    assert.deepEqual(fallbackCalls, [[201, 202, 203], [201], [202], [203]]);
     assert.match(partialRes.content[0].text, /2 of 3/);
     assert.match(partialRes.content[0].text, /Failed: 202/);
+});
+
+test('deleteEmails and moveEmails verify removal, retry silently skipped UIDs sequentially, and never report missing UIDs as moved', async () => {
+    const server = new YahooMailMCPServer();
+
+    // Mailbox has 301, 302, 303 (304 does NOT exist).
+    // Simulate a server that only moves the first UID on a multi-UID move,
+    // and fails to move 303 even on single-UID retry.
+    const mailboxUids = new Set([301, 302, 303]);
+    const trashUids = new Set();
+    const moveCalls = [];
+
+    server.createImapConnection = async () => ({
+        openBox: (f, ro, cb) => process.nextTick(() => cb(null, {})),
+        search: (criteria, cb) => {
+            // criteria is [['UID', ...candidateUids]]
+            const requested = criteria[0].slice(1);
+            const present = requested.filter(u => mailboxUids.has(u));
+            process.nextTick(() => cb(null, present));
+        },
+        move: (source, dest, cb) => {
+            assert.ok(Array.isArray(source), 'imap.move must receive an Array of UIDs');
+            moveCalls.push({ source: [...source], dest });
+            if (source.length > 1) {
+                // Simulate server silently moving only the first UID
+                const first = source[0];
+                if (mailboxUids.delete(first)) trashUids.add(first);
+            } else {
+                const uid = source[0];
+                if (uid !== 303 && mailboxUids.delete(uid)) {
+                    trashUids.add(uid);
+                }
+            }
+            process.nextTick(() => cb(null));
+        },
+        end: () => {}
+    });
+
+    const res = await server.deleteEmails([301, 302, 303, 304], 'INBOX');
+    const text = res.content[0].text;
+
+    // 301 moved in batch, 302 moved in sequential retry, 303 remained in INBOX, 304 never existed
+    assert.deepEqual([...trashUids].sort(), [301, 302]);
+    assert.deepEqual(moveCalls, [
+        { source: [301, 302, 303], dest: 'Trash' },
+        { source: [302], dest: 'Trash' },
+        { source: [303], dest: 'Trash' }
+    ]);
+    assert.match(text, /Successfully moved to Trash 2 of 4 email\(s\)/);
+    assert.match(text, /Successful: 301, 302/);
+    assert.match(text, /Failed: 304, 303/);
+});
+
+test('withImap serializes concurrent tool calls over a single reused IMAP login and reconnects if stale', async () => {
+    const server = new YahooMailMCPServer();
+    let loginCount = 0;
+    let activeOps = 0;
+    let maxConcurrentOps = 0;
+    const moved = [];
+
+    const makeMockImap = ({ failFirstOpen = false } = {}) => {
+        const conn = new EventEmitter();
+        conn.state = 'authenticated';
+        let firstOpen = failFirstOpen;
+        conn.openBox = (folder, ro, cb) => {
+            activeOps++;
+            maxConcurrentOps = Math.max(maxConcurrentOps, activeOps);
+            setTimeout(() => {
+                if (firstOpen) {
+                    firstOpen = false;
+                    activeOps--;
+                    conn.state = 'disconnected';
+                    cb(new Error('Socket unexpectedly closed'));
+                    return;
+                }
+                cb(null, {});
+            }, 5);
+        };
+        conn.move = (uids, dest, cb) => {
+            setTimeout(() => {
+                moved.push(...uids);
+                activeOps--;
+                cb(null);
+            }, 5);
+        };
+        conn.end = () => {
+            conn.state = 'disconnected';
+            conn.emit('end');
+        };
+        return conn;
+    };
+
+    server.createImapConnection = async () => {
+        loginCount++;
+        return makeMockImap();
+    };
+
+    // Fire 5 parallel single-UID deleteEmails calls (previously triggered 5 simultaneous LOGINs)
+    await Promise.all([
+        server.deleteEmails([401], 'INBOX'),
+        server.deleteEmails([402], 'INBOX'),
+        server.deleteEmails([403], 'INBOX'),
+        server.deleteEmails([404], 'INBOX'),
+        server.deleteEmails([405], 'INBOX')
+    ]);
+
+    assert.equal(loginCount, 1, 'All 5 concurrent calls must reuse a single IMAP login');
+    assert.equal(maxConcurrentOps, 1, 'IMAP operations must be serialized (never overlap on one connection)');
+    assert.deepEqual(moved, [401, 402, 403, 404, 405]);
+
+    // Simulate the pooled connection going stale before the next call -> should transparently reconnect once
+    const staleConn = server._imapConn;
+    staleConn.openBox = (f, ro, cb) => {
+        staleConn.state = 'disconnected';
+        process.nextTick(() => cb(new Error('Not authenticated')));
+    };
+
+    await server.deleteEmails([406], 'INBOX');
+    assert.equal(loginCount, 2, 'Should open 1 fresh connection after stale pooled connection fails');
+    assert.deepEqual(moved, [401, 402, 403, 404, 405, 406]);
+
+    server.closeImapConnection();
 });
 
 test('createDraft uses literal \\Draft flag and getReplyContext fetches headers only', async () => {
@@ -928,4 +1052,35 @@ test('searchEmails supports body, flaggedOnly, and offset pagination; createFold
     const folderData = JSON.parse(folderRes.content[0].text);
     assert.equal(folderData.status, 'folder_created');
     assert.equal(folderData.folder, 'Receipts');
+});
+
+test('real node-imap Connection.prototype.move receives full multi-UID list without validateUIDList truncation', async () => {
+    const server = new YahooMailMCPServer();
+    const enqueuedCommands = [];
+
+    server.createImapConnection = async () => {
+        const conn = Object.create(Imap.prototype);
+        conn._box = { name: 'INBOX', permFlags: ['\\Deleted'], flags: ['\\Deleted'] };
+        conn._caps = ['MOVE', 'UIDPLUS'];
+        conn.serverSupports = (cap) => conn._caps.includes(cap);
+        conn.openBox = (folder, ro, cb) => process.nextTick(() => cb(null, conn._box));
+        conn._enqueue = (cmd, cb) => {
+            enqueuedCommands.push(cmd);
+            process.nextTick(() => cb(null));
+        };
+        conn.search = undefined; // test pure move wire command directly
+        conn.end = () => {};
+        return conn;
+    };
+
+    const delRes = await server.deleteEmails([501, 502, 503], 'INBOX');
+    assert.match(delRes.content[0].text, /Successfully moved to Trash 3 email\(s\) with UIDs: 501, 502, 503/);
+
+    const moveRes = await server.moveEmails([601, 602], 'Receipts', 'INBOX');
+    assert.match(moveRes.content[0].text, /Successfully moved to Receipts 2 email\(s\) with UIDs: 601, 602/);
+
+    assert.deepEqual(enqueuedCommands, [
+        'UID MOVE 501,502,503 "Trash"',
+        'UID MOVE 601,602 "Receipts"'
+    ]);
 });
