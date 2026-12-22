@@ -16,6 +16,9 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
+import dns from 'dns';
+import https from 'https';
+import net from 'net';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import { fileURLToPath } from 'url';
@@ -343,6 +346,482 @@ export function selectEmailBody(plainText, htmlText, options = {}) {
 }
 
 /**
+ * Parse RFC 2369 / RFC 8058 List-Unsubscribe and List-Unsubscribe-Post headers.
+ * Never inspects email body links; only uses headers.
+ */
+export function parseListUnsubscribeHeaders(listUnsubscribeRaw, listUnsubscribePostRaw) {
+    const rawList = Array.isArray(listUnsubscribeRaw)
+        ? listUnsubscribeRaw.join(', ').trim()
+        : String(listUnsubscribeRaw || '').trim();
+    const rawPost = Array.isArray(listUnsubscribePostRaw)
+        ? listUnsubscribePostRaw.join('; ').trim()
+        : String(listUnsubscribePostRaw || '').trim();
+
+    const entries = [];
+    const bracketRe = /<([^>]+)>/g;
+    let match;
+    while ((match = bracketRe.exec(rawList)) !== null) {
+        const val = match[1].trim();
+        if (val) entries.push(val);
+    }
+
+    // Fallback for non-bracketed single URLs
+    if (entries.length === 0 && rawList) {
+        for (const token of rawList.split(',')) {
+            const trimmed = token.trim();
+            if (/^(https?:|mailto:)/i.test(trimmed)) {
+                entries.push(trimmed);
+            }
+        }
+    }
+
+    let httpsUrl = null;
+    let mailto = null;
+    for (const entry of entries) {
+        if (!httpsUrl && /^https:\/\//i.test(entry)) {
+            httpsUrl = entry;
+        } else if (!mailto && /^mailto:/i.test(entry)) {
+            mailto = entry;
+        }
+    }
+
+    const hasOneClickPost = /list-unsubscribe\s*=\s*one-click/i.test(rawPost);
+    const supportsOneClick = Boolean(httpsUrl && hasOneClickPost);
+
+    return {
+        supportsOneClick,
+        httpsUrl,
+        mailto,
+        rawHeaders: {
+            listUnsubscribe: rawList || null,
+            listUnsubscribePost: rawPost || null
+        }
+    };
+}
+
+/**
+ * Expand an IPv6 address into 8 16-bit integer groups, returning null if invalid.
+ */
+function parseIpv6Groups(rawIp) {
+    const ip = String(rawIp || '').split('%')[0].trim().toLowerCase();
+    if (!ip || !ip.includes(':')) return null;
+
+    // Handle IPv4-embedded suffix (e.g. ::ffff:127.0.0.1)
+    let normalized = ip;
+    const lastColon = normalized.lastIndexOf(':');
+    const tail = normalized.slice(lastColon + 1);
+    if (tail.includes('.')) {
+        if (net.isIPv4(tail) === false && net.isIP(tail) !== 4) return null;
+        const octets = tail.split('.').map(n => parseInt(n, 10));
+        if (octets.length !== 4 || octets.some(n => Number.isNaN(n) || n < 0 || n > 255)) return null;
+        const hi = ((octets[0] << 8) | octets[1]).toString(16);
+        const lo = ((octets[2] << 8) | octets[3]).toString(16);
+        normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+    }
+
+    const parts = normalized.split('::');
+    if (parts.length > 2) return null;
+
+    const left = parts[0] ? parts[0].split(':').filter(Boolean) : [];
+    const right = parts.length === 2 && parts[1] ? parts[1].split(':').filter(Boolean) : [];
+    const missing = 8 - (left.length + right.length);
+    if (parts.length === 1 && missing !== 0) return null;
+    if (parts.length === 2 && missing < 0) return null;
+
+    const full = [...left, ...Array(Math.max(0, missing)).fill('0'), ...right];
+    if (full.length !== 8) return null;
+
+    const groups = [];
+    for (const g of full) {
+        if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+        groups.push(parseInt(g, 16));
+    }
+    return groups;
+}
+
+/**
+ * Check whether an IPv4 address string falls in a blocked/non-public range.
+ */
+function isBlockedIpv4(ip) {
+    const octets = String(ip || '').split('.').map(n => parseInt(n, 10));
+    if (octets.length !== 4 || octets.some(n => Number.isNaN(n) || n < 0 || n > 255)) {
+        return true; // fail closed
+    }
+    const [a, b, c] = octets;
+    if (a === 0) return true;                                  // 0.0.0.0/8 unspecified
+    if (a === 10) return true;                                 // 10.0.0.0/8 private
+    if (a === 100 && b >= 64 && b <= 127) return true;         // 100.64.0.0/10 CGNAT
+    if (a === 127) return true;                                // 127.0.0.0/8 loopback
+    if (a === 169 && b === 254) return true;                   // 169.254.0.0/16 link-local / metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;          // 172.16.0.0/12 private
+    if (a === 192 && b === 0 && c === 0) return true;          // 192.0.0.0/24 IETF protocol
+    if (a === 192 && b === 0 && c === 2) return true;          // 192.0.2.0/24 TEST-NET-1
+    if (a === 192 && b === 168) return true;                   // 192.168.0.0/16 private
+    if (a === 198 && (b === 18 || b === 19)) return true;      // 198.18.0.0/15 benchmarking
+    if (a === 198 && b === 51 && c === 100) return true;       // 198.51.100.0/24 TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true;        // 203.0.113.0/24 TEST-NET-3
+    if (a >= 224) return true;                                 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+    return false;
+}
+
+/**
+ * Strict SSRF IP check: returns true if the IP (IPv4 or IPv6) is loopback, private,
+ * link-local, CGNAT, multicast, unspecified, documentation, or invalid.
+ */
+export function isBlockedIp(rawIp) {
+    if (!rawIp || typeof rawIp !== 'string') return true;
+    const cleaned = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0];
+    const family = net.isIP(cleaned);
+
+    if (family === 4) {
+        return isBlockedIpv4(cleaned);
+    }
+
+    if (family === 6) {
+        const g = parseIpv6Groups(cleaned);
+        if (!g) return true;
+
+        const isAllZero = g.every(v => v === 0);
+        if (isAllZero) return true; // :: unspecified
+
+        const isLoopback = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 &&
+            g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1;
+        if (isLoopback) return true; // ::1 loopback
+
+        // IPv4-mapped IPv6 (::ffff:0:0/96) -> validate embedded IPv4
+        const isV4Mapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 &&
+            g[4] === 0 && g[5] === 0xffff;
+        if (isV4Mapped) {
+            const v4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+            return isBlockedIpv4(v4);
+        }
+
+        // IPv4-compatible IPv6 (::/96) -> treat as blocked
+        if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+            return true;
+        }
+
+        // NAT64 well-known & local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
+        if (g[0] === 0x0064 && g[1] === 0xff9b && (g[2] === 0 || g[2] === 1)) return true;
+
+        // Discard-only (100::/64)
+        if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+
+        // Documentation (2001:db8::/32)
+        if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+
+        // Unique local / private (fc00::/7)
+        if ((g[0] & 0xfe00) === 0xfc00) return true;
+
+        // Link-local (fe80::/10) and site-local deprecated (fec0::/10)
+        if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
+
+        // Multicast (ff00::/8)
+        if ((g[0] & 0xff00) === 0xff00) return true;
+
+        return false;
+    }
+
+    return true; // fail closed on invalid IP
+}
+
+/**
+ * Validate an unsubscribe URL against strict SSRF rules:
+ * - https: only, no embedded credentials
+ * - reject localhost / .local / .internal hostnames
+ * - resolve DNS and verify EVERY resolved IPv4/IPv6 address is publicly routable
+ */
+export async function validateUnsubscribeUrl(urlString, lookupFn = dns.promises.lookup) {
+    let parsed;
+    try {
+        parsed = new URL(urlString);
+    } catch {
+        throw new Error('Blocked unsubscribe URL: invalid URL format');
+    }
+
+    if (parsed.protocol !== 'https:') {
+        throw new Error(`Blocked unsubscribe URL: only https:// is allowed (got ${parsed.protocol})`);
+    }
+
+    if (parsed.username || parsed.password) {
+        throw new Error('Blocked unsubscribe URL: embedded credentials are not allowed');
+    }
+
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!hostname) {
+        throw new Error('Blocked unsubscribe URL: missing hostname');
+    }
+
+    if (
+        hostname === 'localhost' ||
+        hostname.endsWith('.localhost') ||
+        hostname.endsWith('.local') ||
+        hostname.endsWith('.internal')
+    ) {
+        throw new Error(`Blocked unsubscribe URL: local/internal hostname "${hostname}" is not allowed`);
+    }
+
+    const literalFamily = net.isIP(hostname);
+    if (literalFamily !== 0) {
+        if (isBlockedIp(hostname)) {
+            throw new Error(`Blocked unsubscribe URL: IP address "${hostname}" is in a private or restricted range`);
+        }
+        return {
+            url: parsed,
+            resolvedAddress: hostname,
+            resolvedFamily: literalFamily
+        };
+    }
+
+    let records;
+    try {
+        records = await lookupFn(hostname, { all: true });
+    } catch (err) {
+        throw new Error(`Blocked unsubscribe URL: DNS lookup failed for "${hostname}": ${err.message}`);
+    }
+
+    if (!Array.isArray(records) || records.length === 0) {
+        throw new Error(`Blocked unsubscribe URL: DNS lookup returned no addresses for "${hostname}"`);
+    }
+
+    for (const rec of records) {
+        if (!rec?.address || isBlockedIp(rec.address)) {
+            throw new Error(`Blocked unsubscribe URL: "${hostname}" resolved to restricted IP "${rec?.address || 'unknown'}"`);
+        }
+    }
+
+    return {
+        url: parsed,
+        resolvedAddress: records[0].address,
+        resolvedFamily: records[0].family || net.isIP(records[0].address)
+    };
+}
+
+/**
+ * Send an RFC 8058 One-Click HTTPS POST (`List-Unsubscribe=One-Click`) with strict SSRF
+ * validation on the initial URL and every redirect hop (max 3 hops) plus a 10s timeout.
+ */
+export async function postOneClickUnsubscribe(urlString, options = {}) {
+    const {
+        lookupFn = dns.promises.lookup,
+        requestFn = null,
+        timeoutMs = 10000,
+        maxRedirects = 3
+    } = options;
+
+    const body = 'List-Unsubscribe=One-Click';
+    let currentUrl = urlString;
+    let redirectsFollowed = 0;
+
+    while (true) {
+        const validated = await validateUnsubscribeUrl(currentUrl, lookupFn);
+
+        const response = await new Promise((resolve, reject) => {
+            const reqOptions = {
+                protocol: 'https:',
+                hostname: validated.url.hostname.replace(/^\[|\]$/g, ''),
+                port: validated.url.port ? Number(validated.url.port) : 443,
+                path: `${validated.url.pathname}${validated.url.search}`,
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'Content-Length': Buffer.byteLength(body),
+                    'User-Agent': 'yahoo-mail-mcp-server/3.3.0'
+                },
+                servername: validated.url.hostname.replace(/^\[|\]$/g, ''),
+                timeout: timeoutMs,
+                // Pin socket connection to the already-validated IP to prevent DNS rebinding
+                lookup: (_host, _opts, cb) => {
+                    if (typeof _opts === 'function') {
+                        _opts(null, validated.resolvedAddress, validated.resolvedFamily);
+                    } else if (_opts && _opts.all) {
+                        cb(null, [{ address: validated.resolvedAddress, family: validated.resolvedFamily }]);
+                    } else {
+                        cb(null, validated.resolvedAddress, validated.resolvedFamily);
+                    }
+                }
+            };
+
+            const doRequest = requestFn || https.request;
+            const req = doRequest(reqOptions, (res) => {
+                // Drain response body (capped) so sockets close cleanly
+                let bytes = 0;
+                res.on('data', (chunk) => {
+                    bytes += chunk.length;
+                    if (bytes > 8192) res.resume();
+                });
+                res.once('end', () => {
+                    resolve({
+                        statusCode: res.statusCode || 0,
+                        headers: res.headers || {}
+                    });
+                });
+            });
+
+            req.once('timeout', () => {
+                req.destroy(new Error(`Unsubscribe request timed out after ${timeoutMs}ms`));
+            });
+            req.once('error', reject);
+            req.write(body);
+            req.end();
+        });
+
+        const status = response.statusCode;
+        const location = response.headers?.location;
+        if ([301, 302, 303, 307, 308].includes(status) && location) {
+            if (redirectsFollowed >= maxRedirects) {
+                throw new Error(`Blocked unsubscribe redirect: exceeded maximum of ${maxRedirects} redirects`);
+            }
+            currentUrl = new URL(location, validated.url).toString();
+            redirectsFollowed++;
+            continue;
+        }
+
+        return {
+            statusCode: status,
+            finalUrl: validated.url.toString(),
+            redirectsFollowed,
+            resolvedIp: validated.resolvedAddress
+        };
+    }
+}
+
+/**
+ * Extract structured links [{ label, url, domain }] from HTML (or plain text fallback),
+ * decoding &amp; entities, deduping by URL, and capping at maxLinks.
+ */
+export function extractLinksFromEmail(htmlText, plainText = '', options = {}) {
+    const maxLinks = Number.isInteger(options.maxLinks) && options.maxLinks > 0 ? options.maxLinks : 50;
+    const links = [];
+    const seen = new Set();
+
+    const addLink = (rawHref, rawLabel) => {
+        if (links.length >= maxLinks) return;
+        const decodedHref = String(rawHref || '').replace(/&amp;/gi, '&').trim();
+        if (!/^https?:\/\//i.test(decodedHref)) return;
+        let parsed;
+        try {
+            parsed = new URL(decodedHref);
+        } catch {
+            return;
+        }
+        const normalizedUrl = parsed.toString();
+        if (seen.has(normalizedUrl)) return;
+        seen.add(normalizedUrl);
+
+        const cleanLabel = String(rawLabel || '')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&')
+            .replace(/\s+/g, ' ')
+            .trim();
+
+        links.push({
+            label: cleanLabel || parsed.hostname,
+            url: normalizedUrl,
+            domain: parsed.hostname.toLowerCase()
+        });
+    };
+
+    if (typeof htmlText === 'string' && htmlText.trim().length > 0) {
+        const cleanedHtml = htmlText
+            .replace(/<!--[\s\S]*?-->/g, '')
+            .replace(/<(head|style|script|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+        const anchorRe = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+        let m;
+        while ((m = anchorRe.exec(cleanedHtml)) !== null) {
+            addLink(m[1], m[2]);
+            if (links.length >= maxLinks) break;
+        }
+    }
+
+    if (links.length === 0 && typeof plainText === 'string' && plainText.trim().length > 0) {
+        const urlRe = /https?:\/\/[^\s<>)"']+/gi;
+        let m;
+        while ((m = urlRe.exec(plainText)) !== null) {
+            const trimmed = m[0].replace(/[.,;:!?)]+$/, '');
+            addLink(trimmed, '');
+            if (links.length >= maxLinks) break;
+        }
+    }
+
+    return links;
+}
+
+/**
+ * Parse RFC 8601 Authentication-Results header(s) into { spf, dkim, dmarc, raw }.
+ */
+export function parseAuthenticationResults(authHeaderRaw) {
+    const raw = Array.isArray(authHeaderRaw)
+        ? authHeaderRaw.filter(Boolean).join('\n').trim()
+        : String(authHeaderRaw || '').trim();
+
+    if (!raw) {
+        return { spf: null, dkim: null, dmarc: null, raw: null };
+    }
+
+    const extractResult = (mech) => {
+        const re = new RegExp(`(?:^|[;\\s])${mech}\\s*=\\s*([a-z0-9_-]+)`, 'i');
+        const m = raw.match(re);
+        return m ? m[1].toLowerCase() : null;
+    };
+
+    return {
+        spf: extractResult('spf'),
+        dkim: extractResult('dkim'),
+        dmarc: extractResult('dmarc'),
+        raw
+    };
+}
+
+/**
+ * Extract angle-bracketed Message-IDs from References / In-Reply-To / Message-ID headers.
+ */
+export function extractMessageIdList(headerVal) {
+    const raw = Array.isArray(headerVal) ? headerVal.join(' ') : String(headerVal || '');
+    const ids = [];
+    const re = /<[^<>\s]+>/g;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+        const normalized = m[0].trim().toLowerCase();
+        if (normalized && !ids.includes(normalized)) {
+            ids.push(normalized);
+        }
+    }
+    if (ids.length === 0 && raw.trim()) {
+        const single = raw.trim().toLowerCase();
+        if (single.includes('@')) ids.push(single.startsWith('<') ? single : `<${single}>`);
+    }
+    return ids;
+}
+
+/**
+ * Normalize an email subject for thread fallback matching (strips Re:/Fwd:/Fw: prefixes).
+ */
+export function normalizeSubjectForThread(subject) {
+    let s = String(subject || '').trim();
+    let prev;
+    do {
+        prev = s;
+        s = s.replace(/^(?:re|fwd?|aw|sv)\s*(?:\[\d+\])?\s*:\s*/i, '').trim();
+    } while (s !== prev);
+    return s.replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
+ * Extract normalized lowercase sender email address and domain from a From header.
+ */
+export function extractSenderAddress(fromHeader) {
+    const raw = String(fromHeader || '').trim();
+    const angleMatch = raw.match(/<([^<>\s@]+@[^<>\s@]+)>/);
+    const bareMatch = raw.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
+    const email = (angleMatch ? angleMatch[1] : (bareMatch ? bareMatch[1] : raw)).trim().toLowerCase();
+    const atIdx = email.lastIndexOf('@');
+    const domain = atIdx !== -1 ? email.slice(atIdx + 1) : '';
+    return { sender: email || 'unknown', domain };
+}
+
+/**
  * Recursively extract attachment part metadata from IMAP BODYSTRUCTURE.
  */
 export function extractAttachmentParts(struct) {
@@ -474,6 +953,9 @@ export async function parseEmailContent(rawInput, options = {}) {
         struct = null,
         maxBodyChars = DEFAULT_MAX_BODY_CHARS,
         preferHtml = false,
+        includeLinks = false,
+        includeHtml = false,
+        includeHeaders = false,
         depth = 0,
         maxDepth = 3
     } = options;
@@ -584,7 +1066,7 @@ export async function parseEmailContent(rawInput, options = {}) {
         fullContent = `${fullContent.slice(0, maxBodyChars)}\n\n[Truncated: showing ${maxBodyChars.toLocaleString('en-US')} of ${originalLength.toLocaleString('en-US')} characters. Full body exceeded the ${maxBodyChars.toLocaleString('en-US')}-character limit.]`;
     }
 
-    return {
+    const result = {
         from: parsed.from?.text || 'Unknown',
         to: parsed.to?.text || 'Unknown',
         subject: parsed.subject || 'No Subject',
@@ -596,6 +1078,51 @@ export async function parseEmailContent(rawInput, options = {}) {
         attachments,
         hasAttachments: attachments.length > 0 || structParts.length > 0
     };
+
+    if (depth === 0 && includeLinks) {
+        result.links = extractLinksFromEmail(
+            typeof parsed.html === 'string' ? parsed.html : '',
+            typeof parsed.text === 'string' ? parsed.text : ''
+        );
+    }
+
+    if (depth === 0 && includeHtml) {
+        const rawHtml = typeof parsed.html === 'string' ? parsed.html.trim() : '';
+        if (rawHtml) {
+            if (Number.isFinite(maxBodyChars) && maxBodyChars > 0 && rawHtml.length > maxBodyChars) {
+                result.html = `${rawHtml.slice(0, maxBodyChars)}\n<!-- [Truncated: showing ${maxBodyChars.toLocaleString('en-US')} of ${rawHtml.length.toLocaleString('en-US')} HTML characters] -->`;
+            } else {
+                result.html = rawHtml;
+            }
+        } else {
+            result.html = null;
+        }
+    }
+
+    if (depth === 0 && includeHeaders) {
+        const rawHeaderLines = Array.isArray(parsed.headerLines) ? parsed.headerLines : [];
+        const getRawHeaderValues = (name) => {
+            const lower = name.toLowerCase();
+            return rawHeaderLines
+                .filter(h => String(h.key || '').toLowerCase() === lower)
+                .map(h => String(h.line || '').replace(/^[^:]+:\s*/, '').trim())
+                .filter(Boolean);
+        };
+        const authValues = getRawHeaderValues('authentication-results');
+        const returnPathValues = getRawHeaderValues('return-path');
+        const inReplyToValues = getRawHeaderValues('in-reply-to');
+        const referencesValues = getRawHeaderValues('references');
+
+        result.headers = {
+            authenticationResults: parseAuthenticationResults(authValues),
+            returnPath: returnPathValues[0] || (parsed.headers?.get('return-path')?.text ?? null),
+            messageId: parsed.messageId || null,
+            inReplyTo: parsed.inReplyTo || inReplyToValues[0] || null,
+            references: extractMessageIdList(parsed.references || referencesValues)
+        };
+    }
+
+    return result;
 }
 
 /**
@@ -621,7 +1148,20 @@ export function formatEmailOutput(email) {
         }
     }
 
+    if (email.headers) {
+        lines.push('', '--- Headers ---', JSON.stringify(email.headers));
+    }
+
     lines.push('', '--- Content ---', `${email.content}`);
+
+    if (Array.isArray(email.links)) {
+        lines.push('', `--- Links (${email.links.length}) ---`, JSON.stringify(email.links));
+    }
+
+    if (email.html !== undefined) {
+        lines.push('', '--- HTML ---', email.html || '(No HTML part)');
+    }
+
     return lines.join('\n');
 }
 
@@ -661,7 +1201,7 @@ class YahooMailMCPServer {
         const server = new Server(
             {
                 name: 'yahoo-mail-mcp',
-                version: '3.2.2',
+                version: '3.3.0',
             },
             {
                 capabilities: {
@@ -734,6 +1274,21 @@ class YahooMailMCPServer {
                                 preferHtml: {
                                     type: 'boolean',
                                     description: 'Optional: prefer converting text/html to readable plain text even when text/plain is present (default: false; HTML-only fallback stubs are automatically replaced with text/html)',
+                                    default: false
+                                },
+                                includeLinks: {
+                                    type: 'boolean',
+                                    description: 'Optional: extract structured links [{ label, url, domain }] from HTML (or plain text fallback) (default: false)',
+                                    default: false
+                                },
+                                includeHtml: {
+                                    type: 'boolean',
+                                    description: 'Optional: include raw HTML body (respecting maxBodyChars) for edge-case layout inspection (default: false)',
+                                    default: false
+                                },
+                                includeHeaders: {
+                                    type: 'boolean',
+                                    description: 'Optional: include parsed authenticationResults (SPF/DKIM/DMARC), returnPath, messageId, inReplyTo, and references (default: false)',
                                     default: false
                                 }
                             },
@@ -827,10 +1382,19 @@ class YahooMailMCPServer {
                                     description: 'Only return unread emails (default: false)',
                                     default: false
                                 },
+                                readOnly: {
+                                    type: 'boolean',
+                                    description: 'Only return read emails (opposite of unreadOnly, default: false)',
+                                    default: false
+                                },
                                 flaggedOnly: {
                                     type: 'boolean',
                                     description: 'Only return flagged/starred emails (default: false)',
                                     default: false
+                                },
+                                hasAttachments: {
+                                    type: 'boolean',
+                                    description: 'Optional: filter to only emails with attachments (true) or without attachments (false)'
                                 },
                                 folder: {
                                     type: 'string',
@@ -839,6 +1403,242 @@ class YahooMailMCPServer {
                                 }
                             },
                             required: []
+                        }
+                    },
+                    {
+                        name: 'search_all_folders',
+                        description: 'Search emails across multiple folders (default: INBOX, Archive, Sent) in a single IMAP session, tagging each result with its folder.',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                query: {
+                                    type: 'string',
+                                    description: 'Search term for subject or sender (can be empty for date/body/flag-only searches)',
+                                    default: ''
+                                },
+                                body: {
+                                    type: 'string',
+                                    description: 'Search term within email body/text (IMAP TEXT search)',
+                                    default: null
+                                },
+                                count: {
+                                    type: 'number',
+                                    description: 'Number of results to return (default: 10, max: 50)',
+                                    default: 10
+                                },
+                                offset: {
+                                    type: 'number',
+                                    description: 'Number of matching emails to skip from newest (default: 0)',
+                                    default: 0
+                                },
+                                dateFrom: {
+                                    type: 'string',
+                                    description: 'Filter emails from this date onwards (ISO 8601 or RFC 2822 format)',
+                                    default: null
+                                },
+                                dateTo: {
+                                    type: 'string',
+                                    description: 'Filter emails up to this date (ISO 8601 or RFC 2822 format)',
+                                    default: null
+                                },
+                                sender: {
+                                    type: 'string',
+                                    description: 'Filter by specific sender email address or name',
+                                    default: null
+                                },
+                                unreadOnly: {
+                                    type: 'boolean',
+                                    description: 'Only return unread emails (default: false)',
+                                    default: false
+                                },
+                                readOnly: {
+                                    type: 'boolean',
+                                    description: 'Only return read emails (default: false)',
+                                    default: false
+                                },
+                                flaggedOnly: {
+                                    type: 'boolean',
+                                    description: 'Only return flagged/starred emails (default: false)',
+                                    default: false
+                                },
+                                hasAttachments: {
+                                    type: 'boolean',
+                                    description: 'Optional: filter to only emails with attachments (true) or without attachments (false)'
+                                },
+                                folders: {
+                                    type: 'array',
+                                    items: { type: 'string' },
+                                    description: 'Folders to search (default: ["INBOX", "Archive", "Sent"])',
+                                    default: ['INBOX', 'Archive', 'Sent']
+                                }
+                            },
+                            required: []
+                        }
+                    },
+                    {
+                        name: 'get_email_headers',
+                        description: 'Inspect raw routing, threading, unsubscribe, and authentication headers (SPF/DKIM/DMARC) for an email UID to verify sender authenticity and detect spoofing.',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                uid: {
+                                    type: 'number',
+                                    description: 'UID of the email to inspect'
+                                },
+                                folder: {
+                                    type: 'string',
+                                    description: 'Folder containing the email (default: INBOX)',
+                                    default: 'INBOX'
+                                }
+                            },
+                            required: ['uid']
+                        }
+                    },
+                    {
+                        name: 'get_unsubscribe_info',
+                        description: 'Inspect RFC 2369 / RFC 8058 List-Unsubscribe and List-Unsubscribe-Post headers for an email UID without clicking any body links.',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                uid: {
+                                    type: 'number',
+                                    description: 'UID of the email to inspect'
+                                },
+                                folder: {
+                                    type: 'string',
+                                    description: 'Folder containing the email (default: INBOX)',
+                                    default: 'INBOX'
+                                }
+                            },
+                            required: ['uid']
+                        }
+                    },
+                    {
+                        name: 'unsubscribe_email',
+                        description: 'Safely execute RFC 8058 One-Click unsubscribe via HTTPS POST (List-Unsubscribe=One-Click) with strict SSRF protection. Only executes when BOTH an https:// List-Unsubscribe URL AND List-Unsubscribe-Post: List-Unsubscribe=One-Click header are present; never clicks body links or sends mailto: emails.',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                uid: {
+                                    type: 'number',
+                                    description: 'UID of the email to unsubscribe from'
+                                },
+                                folder: {
+                                    type: 'string',
+                                    description: 'Folder containing the email (default: INBOX)',
+                                    default: 'INBOX'
+                                },
+                                dryRun: {
+                                    type: 'boolean',
+                                    description: 'If true, validate headers and SSRF rules without sending the HTTP POST (default: false)',
+                                    default: false
+                                }
+                            },
+                            required: ['uid']
+                        }
+                    },
+                    {
+                        name: 'read_attachment_text',
+                        description: 'Extract readable plain text directly in-server from PDF, .txt, .csv, .html, JSON, XML, or Markdown email attachments (up to 10 MB). Returns clear errors for encrypted, scanned, or unsupported binary files.',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                uid: {
+                                    type: 'number',
+                                    description: 'UID of the email containing the attachment'
+                                },
+                                partId: {
+                                    type: 'string',
+                                    description: 'Part ID of the attachment from read_email output (e.g., "2" or "1.2")'
+                                },
+                                filename: {
+                                    type: 'string',
+                                    description: 'Filename of the attachment from read_email output (case-insensitive match)'
+                                },
+                                folder: {
+                                    type: 'string',
+                                    description: 'Folder containing the email (default: INBOX)',
+                                    default: 'INBOX'
+                                },
+                                maxChars: {
+                                    type: 'number',
+                                    description: 'Maximum characters to return (default: 20,000, max: 50,000)',
+                                    default: 20000
+                                }
+                            },
+                            required: ['uid']
+                        }
+                    },
+                    {
+                        name: 'get_thread',
+                        description: 'Reconstruct an email conversation thread across folders using Message-ID, In-Reply-To, and References (with graceful fallback to normalized subject matching), sorted chronologically.',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                uid: {
+                                    type: 'number',
+                                    description: 'Seed email UID in the thread'
+                                },
+                                folder: {
+                                    type: 'string',
+                                    description: 'Folder containing the seed email (default: INBOX)',
+                                    default: 'INBOX'
+                                },
+                                folders: {
+                                    type: 'array',
+                                    items: { type: 'string' },
+                                    description: 'Folders to scan for thread messages (default: ["INBOX", "Archive", "Sent"])',
+                                    default: ['INBOX', 'Archive', 'Sent']
+                                },
+                                maxMessages: {
+                                    type: 'number',
+                                    description: 'Maximum number of messages to return (default: 20, max: 50)',
+                                    default: 20
+                                },
+                                includeBodies: {
+                                    type: 'boolean',
+                                    description: 'Include readable message bodies and snippets (default: false)',
+                                    default: false
+                                }
+                            },
+                            required: ['uid']
+                        }
+                    },
+                    {
+                        name: 'get_folder_stats',
+                        description: 'Get total and unread message counts ({ folder, total, unread }) for all mailbox folders via IMAP STATUS.',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {}
+                        }
+                    },
+                    {
+                        name: 'list_top_senders',
+                        description: 'Scan recent messages in a folder within a date window and return top senders sorted by volume with unread counts and latest date.',
+                        inputSchema: {
+                            type: 'object',
+                            properties: {
+                                folder: {
+                                    type: 'string',
+                                    description: 'Folder to scan (default: INBOX)',
+                                    default: 'INBOX'
+                                },
+                                days: {
+                                    type: 'number',
+                                    description: 'Number of recent days to scan (default: 30, max: 365)',
+                                    default: 30
+                                },
+                                limit: {
+                                    type: 'number',
+                                    description: 'Maximum number of top senders to return (default: 25, max: 100)',
+                                    default: 25
+                                },
+                                maxScan: {
+                                    type: 'number',
+                                    description: 'Maximum number of recent messages to scan (default: 300, max: 1000)',
+                                    default: 300
+                                }
+                            }
                         }
                     },
                     {
@@ -1153,11 +1953,45 @@ class YahooMailMCPServer {
                     case 'read_email':
                         return await this.readEmail(args.uids, args.folder, {
                             maxBodyChars: args?.maxBodyChars,
-                            preferHtml: Boolean(args?.preferHtml)
+                            preferHtml: Boolean(args?.preferHtml),
+                            includeLinks: Boolean(args?.includeLinks),
+                            includeHtml: Boolean(args?.includeHtml),
+                            includeHeaders: Boolean(args?.includeHeaders)
                         });
 
                     case 'get_attachment':
                         return await this.getAttachment(args, context);
+
+                    case 'read_attachment_text':
+                        return await this.readAttachmentText(args || {});
+
+                    case 'get_email_headers':
+                        return await this.getEmailHeaders(args.uid, args?.folder || 'INBOX');
+
+                    case 'get_unsubscribe_info':
+                        return await this.getUnsubscribeInfo(args.uid, args?.folder || 'INBOX');
+
+                    case 'unsubscribe_email':
+                        return await this.unsubscribeEmail(args.uid, args?.folder || 'INBOX', Boolean(args?.dryRun));
+
+                    case 'get_thread':
+                        return await this.getThread(args.uid, {
+                            folder: args?.folder || 'INBOX',
+                            folders: args?.folders,
+                            maxMessages: args?.maxMessages,
+                            includeBodies: Boolean(args?.includeBodies)
+                        });
+
+                    case 'get_folder_stats':
+                        return await this.getFolderStats();
+
+                    case 'list_top_senders':
+                        return await this.listTopSenders({
+                            folder: args?.folder || 'INBOX',
+                            days: args?.days,
+                            limit: args?.limit,
+                            maxScan: args?.maxScan
+                        });
 
                     case 'search_emails':
                         return await this.searchEmails(args?.query || '', {
@@ -1167,9 +2001,26 @@ class YahooMailMCPServer {
                             dateFrom: args?.dateFrom || null,
                             dateTo: args?.dateTo || null,
                             sender: args?.sender || null,
-                            unreadOnly: args?.unreadOnly || false,
-                            flaggedOnly: args?.flaggedOnly || false,
+                            unreadOnly: Boolean(args?.unreadOnly),
+                            readOnly: Boolean(args?.readOnly),
+                            flaggedOnly: Boolean(args?.flaggedOnly),
+                            hasAttachments: typeof args?.hasAttachments === 'boolean' ? args.hasAttachments : undefined,
                             folder: args?.folder || 'INBOX'
+                        });
+
+                    case 'search_all_folders':
+                        return await this.searchAllFolders(args?.query || '', {
+                            body: args?.body || null,
+                            count: args?.count || 10,
+                            offset: args?.offset || 0,
+                            dateFrom: args?.dateFrom || null,
+                            dateTo: args?.dateTo || null,
+                            sender: args?.sender || null,
+                            unreadOnly: Boolean(args?.unreadOnly),
+                            readOnly: Boolean(args?.readOnly),
+                            flaggedOnly: Boolean(args?.flaggedOnly),
+                            hasAttachments: typeof args?.hasAttachments === 'boolean' ? args.hasAttachments : undefined,
+                            folders: args?.folders
                         });
 
                     case 'delete_emails':
@@ -1654,162 +2505,125 @@ class YahooMailMCPServer {
     }
 
     /**
-     * Search emails with advanced filters (subject/sender, body text, dates, unread/flagged, pagination)
+     * Internal helper: build IMAP search criteria from search options.
      */
-    async searchEmails(query, options = {}) {
+    _buildSearchCriteria(query, options = {}) {
         const {
             body = null,
-            count = 10,
-            offset = 0,
             dateFrom = null,
             dateTo = null,
             sender = null,
             unreadOnly = false,
-            flaggedOnly = false,
+            readOnly = false,
+            flaggedOnly = false
+        } = options;
+
+        const criteria = [];
+
+        if (query && query.trim().length > 0) {
+            criteria.push([
+                'OR',
+                ['HEADER', 'SUBJECT', query],
+                ['HEADER', 'FROM', query]
+            ]);
+        }
+
+        if (body && body.trim().length > 0) {
+            criteria.push(['TEXT', body.trim()]);
+        }
+
+        if (sender && sender.trim().length > 0) {
+            criteria.push(['HEADER', 'FROM', sender]);
+        }
+
+        if (dateFrom) {
+            const fromDate = new Date(dateFrom);
+            if (isNaN(fromDate.getTime())) {
+                throw new Error(`Invalid dateFrom format: ${dateFrom}. Use ISO 8601 format.`);
+            }
+            criteria.push(['SINCE', fromDate]);
+        }
+
+        if (dateTo) {
+            const toDate = new Date(dateTo);
+            if (isNaN(toDate.getTime())) {
+                throw new Error(`Invalid dateTo format: ${dateTo}. Use ISO 8601 format.`);
+            }
+            criteria.push(['BEFORE', toDate]);
+        }
+
+        if (unreadOnly) {
+            criteria.push('UNSEEN');
+        } else if (readOnly) {
+            criteria.push('SEEN');
+        }
+
+        if (flaggedOnly) {
+            criteria.push('FLAGGED');
+        }
+
+        if (criteria.length === 0) {
+            criteria.push('ALL');
+        }
+
+        return criteria;
+    }
+
+    /**
+     * Internal helper: execute a search in a single folder over an already-open IMAP connection.
+     */
+    async _searchFolderOnImap(imap, query, options = {}) {
+        const {
+            count = 10,
+            offset = 0,
+            hasAttachments = undefined,
             folder = 'INBOX'
         } = options;
 
-        // Validate query parameter (allow empty for date/body/flag-only searches)
-        if (query === undefined || query === null) {
-            return {
-                content: [{
-                    type: 'text',
-                    text: 'Error: query is required (use empty string "" for searches without text criteria)'
-                }]
-            };
-        }
+        const criteria = this._buildSearchCriteria(query, options);
+        const filterByAttachment = typeof hasAttachments === 'boolean';
 
-        // Validate count parameter
-        if (count < 1 || count > 50) {
-            return {
-                content: [{
-                    type: 'text',
-                    text: 'Error: count must be between 1 and 50'
-                }]
-            };
-        }
-
-        if (offset < 0) {
-            return {
-                content: [{
-                    type: 'text',
-                    text: 'Error: offset must be non-negative'
-                }]
-            };
-        }
-
-        return this.withImap((imap) => new Promise((resolve, reject) => {
+        return new Promise((resolve, reject) => {
             imap.openBox(folder, true, (err) => {
                 if (err) {
                     reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
                     return;
                 }
 
-                // Build search criteria
-                const criteria = [];
-
-                // Text search (subject or from)
-                if (query && query.trim().length > 0) {
-                    criteria.push([
-                        'OR',
-                        ['HEADER', 'SUBJECT', query],
-                        ['HEADER', 'FROM', query]
-                    ]);
-                }
-
-                // Full-text / body search
-                if (body && body.trim().length > 0) {
-                    criteria.push(['TEXT', body.trim()]);
-                }
-
-                // Sender filter
-                if (sender && sender.trim().length > 0) {
-                    criteria.push(['HEADER', 'FROM', sender]);
-                }
-
-                // Date range filters
-                if (dateFrom) {
-                    try {
-                        const fromDate = new Date(dateFrom);
-                        if (!isNaN(fromDate.getTime())) {
-                            criteria.push(['SINCE', fromDate]);
-                        }
-                    } catch (e) {
-                        reject(new Error(`Invalid dateFrom format: ${dateFrom}. Use ISO 8601 format.`));
-                        return;
-                    }
-                }
-
-                if (dateTo) {
-                    try {
-                        const toDate = new Date(dateTo);
-                        if (!isNaN(toDate.getTime())) {
-                            criteria.push(['BEFORE', toDate]);
-                        }
-                    } catch (e) {
-                        reject(new Error(`Invalid dateTo format: ${dateTo}. Use ISO 8601 format.`));
-                        return;
-                    }
-                }
-
-                // Unread / flagged filters
-                if (unreadOnly) {
-                    criteria.push('UNSEEN');
-                }
-                if (flaggedOnly) {
-                    criteria.push('FLAGGED');
-                }
-
-                // If no criteria, search all
-                if (criteria.length === 0) {
-                    criteria.push('ALL');
-                }
-
                 // CRITICAL: imap.search() returns UIDs by default (NOT sequence numbers)
-                imap.search(criteria, (err, results) => {
-                    if (err) {
-                        reject(err);
+                imap.search(criteria, (searchErr, results) => {
+                    if (searchErr) {
+                        reject(searchErr);
                         return;
                     }
 
                     if (!results || results.length === 0) {
+                        resolve({ emails: [], totalMatches: 0 });
+                        return;
+                    }
+
+                    // When filtering by hasAttachments (which requires BODYSTRUCTURE), scan a wider
+                    // recent window so pagination still yields up to `count` matching emails.
+                    let uidsToFetch;
+                    if (filterByAttachment) {
+                        const scanCap = Math.min(results.length, Math.max((offset + count) * 5, 100), 200);
+                        uidsToFetch = results.slice(Math.max(0, results.length - scanCap));
+                    } else {
+                        const endIdx = Math.max(0, results.length - offset);
+                        const startIdx = Math.max(0, endIdx - count);
+                        uidsToFetch = results.slice(startIdx, endIdx);
+                    }
+
+                    if (uidsToFetch.length === 0) {
                         resolve({
-                            content: [{
-                                type: 'text',
-                                text: JSON.stringify({
-                                    emails: [],
-                                    totalMatches: 0,
-                                    offset,
-                                    folder
-                                })
-                            }]
+                            emails: [],
+                            totalMatches: results.length,
+                            message: 'Offset exceeds available matches'
                         });
                         return;
                     }
 
-                    // Paginate from newest first (UIDs are ascending)
-                    const endIdx = Math.max(0, results.length - offset);
-                    const startIdx = Math.max(0, endIdx - count);
-                    const limitedResults = results.slice(startIdx, endIdx);
-
-                    if (limitedResults.length === 0) {
-                        resolve({
-                            content: [{
-                                type: 'text',
-                                text: JSON.stringify({
-                                    emails: [],
-                                    totalMatches: results.length,
-                                    offset,
-                                    folder,
-                                    message: 'Offset exceeds available matches'
-                                })
-                            }]
-                        });
-                        return;
-                    }
-
-                    // Fetch details for these UIDs including RFC822.SIZE
-                    const fetch = imap.fetch(limitedResults, {
+                    const fetch = imap.fetch([...uidsToFetch], {
                         bodies: 'HEADER.FIELDS (FROM TO SUBJECT DATE)',
                         struct: true,
                         size: true
@@ -1846,29 +2660,189 @@ class YahooMailMCPServer {
                         });
                     });
 
-                    fetch.once('error', (err) => {
-                        reject(err);
+                    fetch.once('error', (fetchErr) => {
+                        reject(fetchErr);
                     });
 
                     fetch.once('end', () => {
                         // Sort by UID (newest first)
                         emails.sort((a, b) => b.uid - a.uid);
 
+                        if (filterByAttachment) {
+                            const filtered = emails.filter(e => e.hasAttachments === hasAttachments);
+                            const paged = filtered.slice(offset, offset + count);
+                            resolve({
+                                emails: paged,
+                                totalMatches: filtered.length
+                            });
+                            return;
+                        }
+
                         resolve({
-                            content: [{
-                                type: 'text',
-                                text: JSON.stringify({
-                                    emails,
-                                    totalMatches: results.length,
-                                    offset,
-                                    folder
-                                })
-                            }]
+                            emails,
+                            totalMatches: results.length
                         });
                     });
                 });
             });
-        }));
+        });
+    }
+
+    /**
+     * Search emails with advanced filters (subject/sender, body text, dates, unread/read/flagged/attachments, pagination)
+     */
+    async searchEmails(query, options = {}) {
+        const {
+            count = 10,
+            offset = 0,
+            folder = 'INBOX'
+        } = options;
+
+        // Validate query parameter (allow empty for date/body/flag-only searches)
+        if (query === undefined || query === null) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: 'Error: query is required (use empty string "" for searches without text criteria)'
+                }]
+            };
+        }
+
+        // Validate count parameter
+        if (count < 1 || count > 50) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: 'Error: count must be between 1 and 50'
+                }]
+            };
+        }
+
+        if (offset < 0) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: 'Error: offset must be non-negative'
+                }]
+            };
+        }
+
+        return this.withImap(async (imap) => {
+            const result = await this._searchFolderOnImap(imap, query, {
+                ...options,
+                count,
+                offset,
+                folder
+            });
+            const payload = {
+                emails: result.emails,
+                totalMatches: result.totalMatches,
+                offset,
+                folder
+            };
+            if (result.message) payload.message = result.message;
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify(payload)
+                }]
+            };
+        });
+    }
+
+    /**
+     * Search emails across multiple folders in a single IMAP session, tagging each result with its folder.
+     */
+    async searchAllFolders(query, options = {}) {
+        const {
+            count = 10,
+            offset = 0,
+            folders = ['INBOX', 'Archive', 'Sent']
+        } = options;
+
+        if (query === undefined || query === null) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: 'Error: query is required (use empty string "" for searches without text criteria)'
+                }]
+            };
+        }
+
+        if (count < 1 || count > 50) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: 'Error: count must be between 1 and 50'
+                }]
+            };
+        }
+
+        if (offset < 0) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: 'Error: offset must be non-negative'
+                }]
+            };
+        }
+
+        const folderList = Array.isArray(folders) && folders.length > 0
+            ? [...new Set(folders.map(f => String(f || '').trim()).filter(Boolean))]
+            : ['INBOX', 'Archive', 'Sent'];
+
+        return this.withImap(async (imap) => {
+            const combined = [];
+            let totalMatches = 0;
+            const foldersSearched = [];
+            const skippedFolders = [];
+            const perFolderLimit = Math.min(offset + count, 50);
+
+            for (const targetFolder of folderList) {
+                try {
+                    const res = await this._searchFolderOnImap(imap, query, {
+                        ...options,
+                        count: perFolderLimit,
+                        offset: 0,
+                        folder: targetFolder
+                    });
+                    foldersSearched.push(targetFolder);
+                    totalMatches += res.totalMatches;
+                    for (const email of res.emails) {
+                        combined.push({
+                            ...email,
+                            folder: targetFolder
+                        });
+                    }
+                } catch (folderErr) {
+                    skippedFolders.push({ folder: targetFolder, reason: folderErr.message });
+                }
+            }
+
+            // Sort newest first by parsed Date timestamp, falling back to UID descending
+            combined.sort((a, b) => {
+                const ta = Date.parse(a.date || '') || 0;
+                const tb = Date.parse(b.date || '') || 0;
+                if (tb !== ta) return tb - ta;
+                return (b.uid || 0) - (a.uid || 0);
+            });
+
+            const paged = combined.slice(offset, offset + count);
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                        emails: paged,
+                        totalMatches,
+                        offset,
+                        foldersSearched,
+                        ...(skippedFolders.length > 0 ? { skippedFolders } : {})
+                    })
+                }]
+            };
+        });
     }
 
     /**
@@ -2062,6 +3036,9 @@ class YahooMailMCPServer {
             ? Math.min(requestedMax, MAX_BODY_CHARS_CAP)
             : DEFAULT_MAX_BODY_CHARS;
         const preferHtml = Boolean(options.preferHtml);
+        const includeLinks = Boolean(options.includeLinks);
+        const includeHtml = Boolean(options.includeHtml);
+        const includeHeaders = Boolean(options.includeHeaders);
 
         return this.withImap(async (imap) => {
             await new Promise((resolve, reject) => {
@@ -2178,9 +3155,11 @@ class YahooMailMCPServer {
                         else if (tp.subtype === 'html') htmlParts.push(decoded);
                     }
 
+                    const joinedPlain = plainParts.join('\n\n');
+                    const joinedHtml = htmlParts.join('\n\n');
                     let bodyText = selectEmailBody(
-                        plainParts.join('\n\n'),
-                        htmlParts.join('\n\n'),
+                        joinedPlain,
+                        joinedHtml,
                         { preferHtml }
                     );
                     if (!bodyText) {
@@ -2194,7 +3173,7 @@ class YahooMailMCPServer {
                         bodyText = `${bodyText.slice(0, maxBodyChars)}\n\n[Truncated: showing ${maxBodyChars.toLocaleString('en-US')} of ${originalLength.toLocaleString('en-US')} characters. Full body exceeded the ${maxBodyChars.toLocaleString('en-US')}-character limit.]`;
                     }
 
-                    emails.push({
+                    const emailEntry = {
                         uid: item.uid,
                         sequenceNumber: item.seqno,
                         from: parsedHeaders.from?.[0] || 'Unknown',
@@ -2214,7 +3193,32 @@ class YahooMailMCPServer {
                         })),
                         content: bodyText,
                         truncated
-                    });
+                    };
+
+                    if (includeLinks) {
+                        emailEntry.links = extractLinksFromEmail(joinedHtml, joinedPlain);
+                    }
+                    if (includeHtml) {
+                        const trimmedHtml = joinedHtml.trim();
+                        if (!trimmedHtml) {
+                            emailEntry.html = null;
+                        } else if (Number.isFinite(maxBodyChars) && maxBodyChars > 0 && trimmedHtml.length > maxBodyChars) {
+                            emailEntry.html = `${trimmedHtml.slice(0, maxBodyChars)}\n<!-- [Truncated: showing ${maxBodyChars.toLocaleString('en-US')} of ${trimmedHtml.length.toLocaleString('en-US')} HTML characters] -->`;
+                        } else {
+                            emailEntry.html = trimmedHtml;
+                        }
+                    }
+                    if (includeHeaders) {
+                        emailEntry.headers = {
+                            authenticationResults: parseAuthenticationResults(parsedHeaders['authentication-results']),
+                            returnPath: parsedHeaders['return-path']?.[0] || null,
+                            messageId: parsedHeaders['message-id']?.[0] || null,
+                            inReplyTo: parsedHeaders['in-reply-to']?.[0] || null,
+                            references: extractMessageIdList(parsedHeaders.references)
+                        };
+                    }
+
+                    emails.push(emailEntry);
                 } catch (selErr) {
                     console.error(`[readEmails] Selective fetch error on UID ${item.uid}:`, selErr);
                     parseErrors.push({
@@ -2272,10 +3276,13 @@ class YahooMailMCPServer {
                                     const parsed = await parseEmailContent(rawBuffer, {
                                         struct: attrs?.struct || null,
                                         maxBodyChars,
-                                        preferHtml
+                                        preferHtml,
+                                        includeLinks,
+                                        includeHtml,
+                                        includeHeaders
                                     });
 
-                                    emails.push({
+                                    const emailEntry = {
                                         uid: attrs?.uid ?? seqno,
                                         sequenceNumber: seqno,
                                         from: parsed.from,
@@ -2288,7 +3295,12 @@ class YahooMailMCPServer {
                                         attachments: parsed.attachments.map(({ content, ...meta }) => meta),
                                         content: parsed.content,
                                         truncated: parsed.truncated
-                                    });
+                                    };
+                                    if (parsed.links !== undefined) emailEntry.links = parsed.links;
+                                    if (parsed.html !== undefined) emailEntry.html = parsed.html;
+                                    if (parsed.headers !== undefined) emailEntry.headers = parsed.headers;
+
+                                    emails.push(emailEntry);
                                 } catch (parseErr) {
                                     console.error(`[readEmails] Error parsing UID ${uidLabel} in "${folder}":`, parseErr);
                                     console.error(`[readEmails] UID ${uidLabel} attrs:`, JSON.stringify({
@@ -3012,6 +4024,749 @@ class YahooMailMCPServer {
                 });
             });
         }));
+    }
+
+    /**
+     * Internal helper: fetch raw parsed headers for a single UID inside an active IMAP session.
+     */
+    async _fetchRawHeadersForUid(imap, uid, folder = 'INBOX', headerSpec = 'HEADER') {
+        await new Promise((resolve, reject) => {
+            imap.openBox(folder, true, (err) => {
+                if (err) reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
+                else resolve();
+            });
+        });
+
+        return new Promise((resolve, reject) => {
+            const fetch = imap.fetch([uid], { bodies: headerSpec });
+            let found = false;
+            const chunks = [];
+            let streamEnded = Promise.resolve();
+
+            fetch.on('message', (msg) => {
+                found = true;
+                msg.on('body', (stream) => {
+                    streamEnded = new Promise((resStream, rejStream) => {
+                        stream.on('data', (chunk) => {
+                            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                        });
+                        stream.once('end', resStream);
+                        stream.once('error', rejStream);
+                    });
+                });
+            });
+
+            fetch.once('error', (fetchErr) => {
+                reject(new Error(`Failed to fetch headers for UID ${uid} in "${folder}": ${fetchErr.message}`));
+            });
+
+            fetch.once('end', async () => {
+                try {
+                    if (!found) {
+                        reject(new Error(`Email with UID ${uid} not found in folder "${folder}"`));
+                        return;
+                    }
+                    await streamEnded;
+                    const rawHeaderText = Buffer.concat(chunks).toString('utf8');
+                    const parsed = Imap.parseHeader(rawHeaderText);
+                    resolve(parsed);
+                } catch (err) {
+                    reject(err);
+                }
+            });
+        });
+    }
+
+    /**
+     * Dedicated header inspection tool (returns authentication results, routing, threading, and unsubscribe headers).
+     */
+    async getEmailHeaders(uid, folder = 'INBOX') {
+        if (!Number.isInteger(uid) || uid <= 0) {
+            throw new Error('uid must be a positive integer');
+        }
+
+        const parsed = await this.withImap((imap) =>
+            this._fetchRawHeadersForUid(imap, uid, folder, 'HEADER')
+        );
+
+        const payload = {
+            uid,
+            folder,
+            messageId: parsed['message-id']?.[0] || null,
+            inReplyTo: parsed['in-reply-to']?.[0] || null,
+            references: extractMessageIdList(parsed.references),
+            returnPath: parsed['return-path']?.[0] || null,
+            replyTo: parsed['reply-to']?.[0] || null,
+            from: parsed.from?.[0] || null,
+            to: parsed.to?.[0] || null,
+            date: parsed.date?.[0] || null,
+            subject: parsed.subject?.[0] || null,
+            listUnsubscribe: parsed['list-unsubscribe']?.join(', ') || null,
+            listUnsubscribePost: parsed['list-unsubscribe-post']?.join('; ') || null,
+            authenticationResults: parseAuthenticationResults(parsed['authentication-results'])
+        };
+
+        return {
+            content: [{
+                type: 'text',
+                text: JSON.stringify(payload)
+            }]
+        };
+    }
+
+    /**
+     * Inspect RFC 2369 / RFC 8058 List-Unsubscribe headers for a single email (never reads body links).
+     */
+    async getUnsubscribeInfo(uid, folder = 'INBOX') {
+        if (!Number.isInteger(uid) || uid <= 0) {
+            throw new Error('uid must be a positive integer');
+        }
+
+        const parsed = await this.withImap((imap) =>
+            this._fetchRawHeadersForUid(
+                imap,
+                uid,
+                folder,
+                'HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)'
+            )
+        );
+
+        const info = parseListUnsubscribeHeaders(
+            parsed['list-unsubscribe'],
+            parsed['list-unsubscribe-post']
+        );
+
+        return {
+            content: [{
+                type: 'text',
+                text: JSON.stringify({
+                    uid,
+                    folder,
+                    ...info
+                })
+            }]
+        };
+    }
+
+    /**
+     * Perform safe RFC 8058 One-Click unsubscribe via HTTPS POST (`List-Unsubscribe=One-Click`).
+     * Never clicks arbitrary body links, never sends mailto: emails, and enforces strict SSRF protection.
+     */
+    async unsubscribeEmail(uid, folder = 'INBOX', dryRun = false, httpOptions = {}) {
+        if (!Number.isInteger(uid) || uid <= 0) {
+            throw new Error('uid must be a positive integer');
+        }
+
+        const parsed = await this.withImap((imap) =>
+            this._fetchRawHeadersForUid(
+                imap,
+                uid,
+                folder,
+                'HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)'
+            )
+        );
+
+        const info = parseListUnsubscribeHeaders(
+            parsed['list-unsubscribe'],
+            parsed['list-unsubscribe-post']
+        );
+
+        if (!info.supportsOneClick) {
+            let reason;
+            if (!info.rawHeaders.listUnsubscribe) {
+                reason = 'Email has no List-Unsubscribe header';
+            } else if (!info.httpsUrl) {
+                reason = 'List-Unsubscribe header does not contain an https:// URL (mailto: and http:// are not auto-executed)';
+            } else {
+                reason = 'Email does not advertise RFC 8058 one-click unsubscribe (missing List-Unsubscribe-Post: List-Unsubscribe=One-Click)';
+            }
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                        unsubscribed: false,
+                        reason,
+                        manualHttpsUrl: info.httpsUrl,
+                        mailto: info.mailto
+                    })
+                }]
+            };
+        }
+
+        // Validate URL & DNS against SSRF rules even in dryRun mode
+        const validated = await validateUnsubscribeUrl(info.httpsUrl, httpOptions.lookupFn);
+
+        if (dryRun) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                        unsubscribed: false,
+                        dryRun: true,
+                        method: 'POST',
+                        url: validated.url.toString(),
+                        contentType: 'application/x-www-form-urlencoded',
+                        body: 'List-Unsubscribe=One-Click',
+                        resolvedIp: validated.resolvedAddress
+                    })
+                }]
+            };
+        }
+
+        const postRes = await postOneClickUnsubscribe(info.httpsUrl, httpOptions);
+        const unsubscribed = postRes.statusCode >= 200 && postRes.statusCode < 300;
+
+        return {
+            content: [{
+                type: 'text',
+                text: JSON.stringify({
+                    unsubscribed,
+                    statusCode: postRes.statusCode,
+                    url: postRes.finalUrl,
+                    redirectsFollowed: postRes.redirectsFollowed,
+                    ...(!unsubscribed ? { reason: `Unsubscribe endpoint returned HTTP ${postRes.statusCode}` } : {})
+                })
+            }]
+        };
+    }
+
+    /**
+     * Extract readable plain text directly in-server for PDF, .txt, .csv, .html, and other text attachments.
+     * Enforces size (10 MB) and character caps, and returns clear errors for encrypted/scanned/unsupported binaries.
+     */
+    async readAttachmentText(args = {}) {
+        const {
+            uid,
+            folder = 'INBOX',
+            partId = null,
+            filename = null,
+            maxChars = DEFAULT_MAX_ATTACHMENT_TEXT_CHARS
+        } = args;
+
+        if (!Number.isInteger(uid) || uid <= 0) {
+            throw new Error('uid must be a positive integer');
+        }
+        if (!partId && !filename) {
+            throw new Error('Either partId or filename is required');
+        }
+
+        const effectiveMaxChars = Number.isFinite(maxChars) && maxChars > 0
+            ? Math.min(Math.floor(maxChars), MAX_BODY_CHARS_CAP)
+            : DEFAULT_MAX_ATTACHMENT_TEXT_CHARS;
+
+        const payload = await this.fetchAttachmentPayload({
+            uid,
+            folder,
+            partId,
+            filename,
+            maxSizeBytes: DEFAULT_MAX_ATTACHMENT_BYTES
+        });
+
+        let extracted;
+        try {
+            extracted = await extractAttachmentText(
+                payload.content,
+                payload.contentType,
+                payload.filename,
+                { maxTextChars: effectiveMaxChars }
+            );
+        } catch (err) {
+            const msg = String(err?.message || err);
+            if (/password|encrypt/i.test(msg)) {
+                throw new Error(`Attachment "${payload.filename}" appears to be encrypted or password-protected and cannot be read as plain text: ${msg}`);
+            }
+            throw new Error(`Failed to extract text from "${payload.filename}" (${payload.contentType}): ${msg}`);
+        }
+
+        if (!extracted) {
+            throw new Error(
+                `Unsupported binary attachment "${payload.filename}" (${payload.contentType}, ${payload.size} bytes). ` +
+                'read_attachment_text supports PDF, plain text, CSV, HTML, JSON, XML, and Markdown attachments.'
+            );
+        }
+
+        if (extracted.kind === 'pdf' && extracted.likelyScanned) {
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                        uid: payload.uid,
+                        folder: payload.folder,
+                        partId: payload.partId,
+                        filename: payload.filename,
+                        contentType: payload.contentType,
+                        size: payload.size,
+                        kind: extracted.kind,
+                        pageCount: extracted.pageCount,
+                        likelyScanned: true,
+                        truncated: extracted.truncated,
+                        originalTextLength: extracted.originalTextLength,
+                        text: extracted.text,
+                        warning: 'PDF appears to be scanned or image-only with little or no extractable text.'
+                    })
+                }]
+            };
+        }
+
+        return {
+            content: [{
+                type: 'text',
+                text: JSON.stringify({
+                    uid: payload.uid,
+                    folder: payload.folder,
+                    partId: payload.partId,
+                    filename: payload.filename,
+                    contentType: payload.contentType,
+                    size: payload.size,
+                    kind: extracted.kind,
+                    ...(extracted.pageCount !== undefined ? { pageCount: extracted.pageCount } : {}),
+                    truncated: extracted.truncated,
+                    originalTextLength: extracted.originalTextLength,
+                    text: extracted.text
+                })
+            }]
+        };
+    }
+
+    /**
+     * Reconstruct an email thread across folders using Message-ID, In-Reply-To, and References
+     * with graceful fallback to normalized subject matching.
+     */
+    async getThread(uid, options = {}) {
+        if (!Number.isInteger(uid) || uid <= 0) {
+            throw new Error('uid must be a positive integer');
+        }
+
+        const {
+            folder = 'INBOX',
+            folders = ['INBOX', 'Archive', 'Sent'],
+            maxMessages = 20,
+            includeBodies = false
+        } = options;
+
+        const effectiveMax = Number.isInteger(maxMessages) && maxMessages > 0
+            ? Math.min(maxMessages, 50)
+            : 20;
+
+        const targetFolders = [
+            folder,
+            ...(Array.isArray(folders) ? folders : ['INBOX', 'Archive', 'Sent'])
+        ].map(f => String(f || '').trim()).filter(Boolean);
+        const uniqueFolders = [...new Set(targetFolders)];
+
+        return this.withImap(async (imap) => {
+            const seedHeaders = await this._fetchRawHeadersForUid(
+                imap,
+                uid,
+                folder,
+                'HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES)'
+            );
+
+            const seedMsgIds = extractMessageIdList(seedHeaders['message-id']);
+            const seedInReplyTo = extractMessageIdList(seedHeaders['in-reply-to']);
+            const seedReferences = extractMessageIdList(seedHeaders.references);
+            const seedSubject = seedHeaders.subject?.[0] || 'No Subject';
+            const normalizedSeedSubject = normalizeSubjectForThread(seedSubject);
+
+            const threadIds = new Set([...seedMsgIds, ...seedInReplyTo, ...seedReferences]);
+            const searchImap = (criteria) => new Promise((resolve) => {
+                imap.search(criteria, (err, results) => {
+                    if (err || !Array.isArray(results)) resolve([]);
+                    else resolve(results);
+                });
+            });
+
+            const fetchFolderCandidates = (uidsToFetch, targetFolder) => new Promise((resolve, reject) => {
+                if (uidsToFetch.length === 0) {
+                    resolve([]);
+                    return;
+                }
+                const fetch = imap.fetch([...uidsToFetch], {
+                    bodies: includeBodies ? '' : 'HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES)',
+                    struct: false,
+                    size: true
+                });
+                const items = [];
+                const parsePromises = [];
+
+                fetch.on('message', (msg) => {
+                    const chunks = [];
+                    let attrs = null;
+                    let bodyEnded = Promise.resolve();
+
+                    msg.on('body', (stream) => {
+                        bodyEnded = new Promise((resS, rejS) => {
+                            stream.on('data', (chunk) => {
+                                chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                            });
+                            stream.once('end', resS);
+                            stream.once('error', rejS);
+                        });
+                    });
+
+                    msg.once('attributes', (attributes) => {
+                        attrs = attributes;
+                    });
+
+                    const p = new Promise((resMsg) => {
+                        msg.once('end', async () => {
+                            try {
+                                await bodyEnded;
+                                const rawBuf = Buffer.concat(chunks);
+                                if (includeBodies) {
+                                    const parsed = await parseEmailContent(rawBuf, {
+                                        maxBodyChars: 4000
+                                    });
+                                    const rawText = rawBuf.toString('utf8');
+                                    const headerEnd = rawText.indexOf('\r\n\r\n') !== -1
+                                        ? rawText.indexOf('\r\n\r\n')
+                                        : rawText.indexOf('\n\n');
+                                    const hdrObj = Imap.parseHeader(headerEnd !== -1 ? rawText.slice(0, headerEnd) : rawText);
+                                    const snippet = String(parsed.content || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+                                    items.push({
+                                        uid: attrs?.uid,
+                                        folder: targetFolder,
+                                        from: parsed.from,
+                                        to: parsed.to,
+                                        date: parsed.date instanceof Date ? parsed.date.toISOString() : String(parsed.date || 'Unknown Date'),
+                                        subject: parsed.subject,
+                                        snippet,
+                                        body: parsed.content,
+                                        _msgIds: extractMessageIdList(hdrObj['message-id'] || parsed.messageId),
+                                        _inReplyTo: extractMessageIdList(hdrObj['in-reply-to']),
+                                        _references: extractMessageIdList(hdrObj.references)
+                                    });
+                                } else {
+                                    const hdrObj = Imap.parseHeader(rawBuf.toString('utf8'));
+                                    const subj = hdrObj.subject?.[0] || 'No Subject';
+                                    items.push({
+                                        uid: attrs?.uid,
+                                        folder: targetFolder,
+                                        from: hdrObj.from?.[0] || 'Unknown',
+                                        to: hdrObj.to?.[0] || 'Unknown',
+                                        date: hdrObj.date?.[0] || 'Unknown Date',
+                                        subject: subj,
+                                        snippet: subj,
+                                        _msgIds: extractMessageIdList(hdrObj['message-id']),
+                                        _inReplyTo: extractMessageIdList(hdrObj['in-reply-to']),
+                                        _references: extractMessageIdList(hdrObj.references)
+                                    });
+                                }
+                            } catch {
+                                // Ignore individual message parse failures in thread scan
+                            }
+                            resMsg();
+                        });
+                    });
+                    parsePromises.push(p);
+                });
+
+                fetch.once('error', reject);
+                fetch.once('end', async () => {
+                    await Promise.all(parsePromises);
+                    resolve(items);
+                });
+            });
+
+            const allCandidates = [];
+            for (const targetFolder of uniqueFolders) {
+                try {
+                    await new Promise((resolve, reject) => {
+                        imap.openBox(targetFolder, true, (err) => {
+                            if (err) reject(err);
+                            else resolve();
+                        });
+                    });
+                } catch {
+                    continue; // Folder may not exist on this account
+                }
+
+                const candidateUidSet = new Set();
+                if (targetFolder === folder) candidateUidSet.add(uid);
+
+                // Search by Message-ID / References / In-Reply-To for key thread IDs
+                const keyIds = [...threadIds].slice(0, 4);
+                for (const id of keyIds) {
+                    const bareId = id.replace(/^<|>$/g, '');
+                    const [byRef, byReply, byMsgId] = await Promise.all([
+                        searchImap([['HEADER', 'REFERENCES', bareId]]),
+                        searchImap([['HEADER', 'IN-REPLY-TO', bareId]]),
+                        searchImap([['HEADER', 'MESSAGE-ID', bareId]])
+                    ]);
+                    for (const u of [...byRef, ...byReply, ...byMsgId]) candidateUidSet.add(u);
+                }
+
+                // Also search by normalized subject to catch replies with stripped References
+                if (normalizedSeedSubject.length >= 3) {
+                    const bySubj = await searchImap([['HEADER', 'SUBJECT', normalizedSeedSubject]]);
+                    for (const u of bySubj.slice(-50)) candidateUidSet.add(u);
+                }
+
+                const candidateUids = [...candidateUidSet].slice(-60);
+                const fetched = await fetchFolderCandidates(candidateUids, targetFolder);
+                allCandidates.push(...fetched);
+            }
+
+            // Expand thread ID graph transitively across all fetched candidates
+            let changed = true;
+            while (changed) {
+                changed = false;
+                for (const msg of allCandidates) {
+                    const allIds = [...msg._msgIds, ...msg._inReplyTo, ...msg._references];
+                    if (allIds.some(id => threadIds.has(id))) {
+                        for (const id of allIds) {
+                            if (!threadIds.has(id)) {
+                                threadIds.add(id);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const headerMatched = allCandidates.filter((msg) => {
+                if (msg.folder === folder && msg.uid === uid) return true;
+                const allIds = [...msg._msgIds, ...msg._inReplyTo, ...msg._references];
+                return allIds.some(id => threadIds.has(id));
+            });
+
+            let matchStrategy = 'headers';
+            let matched = headerMatched;
+
+            // Graceful fallback to normalized subject matching if no other messages matched via headers
+            if (headerMatched.length <= 1 && normalizedSeedSubject.length > 0) {
+                const subjectMatched = allCandidates.filter((msg) =>
+                    (msg.folder === folder && msg.uid === uid) ||
+                    normalizeSubjectForThread(msg.subject) === normalizedSeedSubject
+                );
+                if (subjectMatched.length > headerMatched.length) {
+                    matched = subjectMatched;
+                    matchStrategy = 'subject_fallback';
+                }
+            }
+
+            // Deduplicate by Message-ID (preferring seed folder) or by folder:uid
+            const deduped = [];
+            const seenKeys = new Set();
+            for (const msg of matched) {
+                const msgIdKey = msg._msgIds[0] ? `id:${msg._msgIds[0]}` : `loc:${msg.folder}:${msg.uid}`;
+                if (seenKeys.has(msgIdKey)) continue;
+                seenKeys.add(msgIdKey);
+                const { _msgIds, _inReplyTo, _references, ...clean } = msg;
+                deduped.push(clean);
+            }
+
+            // Sort chronologically (oldest first)
+            deduped.sort((a, b) => {
+                const ta = Date.parse(a.date || '') || 0;
+                const tb = Date.parse(b.date || '') || 0;
+                if (ta !== tb) return ta - tb;
+                return (a.uid || 0) - (b.uid || 0);
+            });
+
+            const limited = deduped.slice(-effectiveMax);
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                        seedUid: uid,
+                        seedFolder: folder,
+                        subject: seedSubject,
+                        matchStrategy,
+                        count: limited.length,
+                        messages: limited
+                    })
+                }]
+            };
+        });
+    }
+
+    /**
+     * Return { folder, total, unread } counts for every mailbox folder via IMAP STATUS over the pooled connection.
+     */
+    async getFolderStats() {
+        return this.withImap(async (imap) => {
+            const boxes = await new Promise((resolve, reject) => {
+                imap.getBoxes((err, result) => {
+                    if (err) reject(new Error(`Failed to retrieve folders: ${err.message}`));
+                    else resolve(result);
+                });
+            });
+
+            const folders = this.flattenFolders(boxes);
+
+            // node-imap throws if status() is called on the currently selected mailbox, so close it first (without expunging)
+            if (imap._box && typeof imap.closeBox === 'function') {
+                await new Promise((resolve) => {
+                    imap.closeBox(false, () => resolve());
+                });
+            }
+
+            const stats = [];
+            for (const f of folders) {
+                const folderName = f.name;
+                try {
+                    const boxStatus = await new Promise((resolve, reject) => {
+                        imap.status(folderName, (err, box) => {
+                            if (err) reject(err);
+                            else resolve(box);
+                        });
+                    });
+                    stats.push({
+                        folder: folderName,
+                        total: boxStatus?.messages?.total ?? 0,
+                        unread: boxStatus?.messages?.unseen ?? 0
+                    });
+                } catch (statusErr) {
+                    stats.push({
+                        folder: folderName,
+                        total: null,
+                        unread: null,
+                        error: statusErr.message
+                    });
+                }
+            }
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                        folders: stats,
+                        count: stats.length
+                    })
+                }]
+            };
+        });
+    }
+
+    /**
+     * Scan recent messages within the past `days` and return top senders sorted by message count.
+     */
+    async listTopSenders(options = {}) {
+        const {
+            folder = 'INBOX',
+            days = 30,
+            limit = 25,
+            maxScan = 300
+        } = options;
+
+        const effectiveDays = Number.isFinite(days) && days > 0 ? Math.min(Math.floor(days), 365) : 30;
+        const effectiveLimit = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 100) : 25;
+        const effectiveMaxScan = Number.isFinite(maxScan) && maxScan > 0 ? Math.min(Math.floor(maxScan), 1000) : 300;
+
+        const sinceDate = new Date(Date.now() - effectiveDays * 24 * 60 * 60 * 1000);
+
+        return this.withImap(async (imap) => {
+            await new Promise((resolve, reject) => {
+                imap.openBox(folder, true, (err) => {
+                    if (err) reject(new Error(`Failed to open folder "${folder}": ${err.message}`));
+                    else resolve();
+                });
+            });
+
+            const matchingUids = await new Promise((resolve, reject) => {
+                imap.search([['SINCE', sinceDate]], (err, results) => {
+                    if (err) reject(err);
+                    else resolve(results || []);
+                });
+            });
+
+            if (matchingUids.length === 0) {
+                return {
+                    content: [{
+                        type: 'text',
+                        text: JSON.stringify({
+                            folder,
+                            days: effectiveDays,
+                            scannedCount: 0,
+                            totalInWindow: 0,
+                            senders: []
+                        })
+                    }]
+                };
+            }
+
+            const uidsToScan = matchingUids.slice(-effectiveMaxScan);
+
+            const senderMap = new Map();
+            await new Promise((resolve, reject) => {
+                const fetch = imap.fetch([...uidsToScan], {
+                    bodies: 'HEADER.FIELDS (FROM DATE)',
+                    struct: false,
+                    size: false
+                });
+
+                fetch.on('message', (msg) => {
+                    const headerChunks = [];
+                    let attrs = null;
+
+                    msg.on('body', (stream) => {
+                        stream.on('data', (chunk) => {
+                            headerChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                        });
+                    });
+
+                    msg.once('attributes', (attributes) => {
+                        attrs = attributes;
+                    });
+
+                    msg.once('end', () => {
+                        const header = Buffer.concat(headerChunks).toString('utf8');
+                        const parsed = Imap.parseHeader(header);
+                        const { sender, domain } = extractSenderAddress(parsed.from?.[0] || '');
+                        const flags = Array.isArray(attrs?.flags) ? attrs.flags : [];
+                        const isUnread = !flags.includes('\\Seen');
+                        const rawDate = parsed.date?.[0] || null;
+                        const ts = rawDate ? (Date.parse(rawDate) || 0) : 0;
+
+                        const existing = senderMap.get(sender);
+                        if (!existing) {
+                            senderMap.set(sender, {
+                                sender,
+                                domain,
+                                count: 1,
+                                unreadCount: isUnread ? 1 : 0,
+                                latestDate: ts ? new Date(ts).toISOString() : rawDate,
+                                _latestTs: ts
+                            });
+                        } else {
+                            existing.count++;
+                            if (isUnread) existing.unreadCount++;
+                            if (ts > existing._latestTs) {
+                                existing._latestTs = ts;
+                                existing.latestDate = new Date(ts).toISOString();
+                            }
+                        }
+                    });
+                });
+
+                fetch.once('error', reject);
+                fetch.once('end', resolve);
+            });
+
+            const senders = [...senderMap.values()]
+                .sort((a, b) => {
+                    if (b.count !== a.count) return b.count - a.count;
+                    return b._latestTs - a._latestTs;
+                })
+                .slice(0, effectiveLimit)
+                .map(({ _latestTs, ...entry }) => entry);
+
+            return {
+                content: [{
+                    type: 'text',
+                    text: JSON.stringify({
+                        folder,
+                        days: effectiveDays,
+                        scannedCount: uidsToScan.length,
+                        totalInWindow: matchingUids.length,
+                        senders
+                    })
+                }]
+            };
+        });
     }
 
     /**
@@ -3828,7 +5583,7 @@ class YahooMailMCPServer {
             res.json({
                 status: 'ok',
                 service: 'yahoo-mail-mcp',
-                version: '3.2.2',
+                version: '3.3.0',
                 timestamp: new Date().toISOString(),
                 environment: {
                     nodeVersion: process.version,
@@ -4033,7 +5788,7 @@ class YahooMailMCPServer {
         app.get('/', (req, res) => {
             res.json({
                 name: 'Yahoo Mail MCP Server',
-                version: '3.2.2',
+                version: '3.3.0',
                 description: 'MCP server for Yahoo Mail access via IMAP',
                 endpoints: {
                     health: '/health',
@@ -4045,8 +5800,16 @@ class YahooMailMCPServer {
                 tools: [
                     'list_emails',
                     'read_email',
+                    'get_email_headers',
+                    'get_unsubscribe_info',
+                    'unsubscribe_email',
                     'get_attachment',
+                    'read_attachment_text',
+                    'get_thread',
                     'search_emails',
+                    'search_all_folders',
+                    'get_folder_stats',
+                    'list_top_senders',
                     'delete_emails',
                     'archive_emails',
                     'mark_as_read',
