@@ -1,6 +1,6 @@
 {
   "name": "yahoo-mail-mcp-server",
-  "version": "3.2.1",
+  "version": "3.2.2",
   "description": "Yahoo Mail MCP Server with OAuth2, IMAP, and SMTP support",
   "main": "server.js",
   "type": "module",

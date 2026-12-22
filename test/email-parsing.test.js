@@ -6,6 +6,8 @@ import Imap from 'imap';
 import {
     YahooMailMCPServer,
     htmlToText,
+    isHtmlOnlyPlainStub,
+    selectEmailBody,
     parseEmailContent,
     extractAttachmentText,
     DEFAULT_MAX_INLINE_BASE64_BYTES
@@ -1083,4 +1085,113 @@ test('real node-imap Connection.prototype.move receives full multi-UID list with
         'UID MOVE 501,502,503 "Trash"',
         'UID MOVE 601,602 "Receipts"'
     ]);
+});
+
+test('Synchrony/CareCredit multipart/alternative HTML-only stub falls back to clean text/html preserving tables and links', async () => {
+    const boundary = '----=_SynchronyPart_001';
+    const rawEmail = [
+        'From: CareCredit <carecredit@emails.synchrony.com>',
+        'To: brad@yahoo.com',
+        'Subject: Your CareCredit statement is ready',
+        'Date: Mon, 21 Dec 2026 14:00:00 -0800',
+        'MIME-Version: 1.0',
+        `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        '',
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="utf-8"',
+        '',
+        'It looks like your email client might not support HTML formatted email. Please view this email in a browser.',
+        `--${boundary}`,
+        'Content-Type: text/html; charset="utf-8"',
+        '',
+        '<html><head><title>Statement Ready</title><style>.hidden{display:none} body{font-family:Arial}</style></head>',
+        '<body>',
+        '<script>alert("ignore me")</script>',
+        '<span>&zwnj;&zwnj;&nbsp;</span>',
+        '<table role="presentation"><tr><td>&nbsp;</td><td><h2>Your Monthly Statement Is Ready</h2></td><td></td></tr></table>',
+        '<table>',
+        '  <tr><td><strong>Account Ending In</strong></td><td>4821</td></tr>',
+        '  <tr><td>Current Balance</td><td>$1,248.75</td></tr>',
+        '  <tr><td>Minimum Payment Due</td><td>$45.00</td></tr>',
+        '  <tr><td>Payment Due Date</td><td>01/18/2027</td></tr>',
+        '</table>',
+        '<p><a href="https://carecredit.syf.com/pay?acct=4821&amp;utm_source=email&amp;utm_campaign=stmt">Pay Now</a></p>',
+        '</body></html>',
+        `--${boundary}--`,
+        ''
+    ].join('\r\n');
+
+    const server = new YahooMailMCPServer();
+    server.createImapConnection = async () => createMockImap({
+        messages: [{
+            uid: 7001,
+            raw: rawEmail,
+            size: Buffer.byteLength(rawEmail)
+        }]
+    });
+
+    const res = await server.readEmails([7001], 'INBOX');
+    const text = res.content[0].text;
+
+    assert.doesNotMatch(text, /might not support HTML/i, 'Should replace HTML-only plain-text stub');
+    assert.doesNotMatch(text, /display:none|alert\(/i, 'Should strip style and script blocks');
+    assert.match(text, /Your Monthly Statement Is Ready/);
+    assert.match(text, /Account Ending In \| 4821/);
+    assert.match(text, /Current Balance \| \$1,248\.75/);
+    assert.match(text, /Minimum Payment Due \| \$45\.00/);
+    assert.match(text, /Payment Due Date \| 01\/18\/2027/);
+    assert.match(text, /Pay Now \(https:\/\/carecredit\.syf\.com\/pay\?acct=4821\)/);
+});
+
+test('normal text/plain emails remain unchanged by default, while preferHtml: true extracts text/html', async () => {
+    const boundary = '----=_NormalPart_002';
+    const rawEmail = [
+        'From: Billing <billing@example.com>',
+        'To: brad@yahoo.com',
+        'Subject: Invoice #9912',
+        'Date: Mon, 21 Dec 2026 15:00:00 -0800',
+        'MIME-Version: 1.0',
+        `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        '',
+        `--${boundary}`,
+        'Content-Type: text/plain; charset="utf-8"',
+        '',
+        'View this email in your browser: https://example.com/view/9912',
+        '',
+        'Hi Brad,',
+        'Your invoice #9912 for $89.00 is attached and ready for review.',
+        'Thank you for being a valued customer! Please reach out if you have any questions about your recent order or billing cycle.',
+        `--${boundary}`,
+        'Content-Type: text/html; charset="utf-8"',
+        '',
+        '<html><body><p>HTML ONLY EXTRA BANNER</p><table><tr><td>Invoice</td><td>#9912</td></tr><tr><td>Total</td><td>$89.00</td></tr></table></body></html>',
+        `--${boundary}--`,
+        ''
+    ].join('\r\n');
+
+    const server = new YahooMailMCPServer();
+    server.createImapConnection = async () => createMockImap({
+        messages: [{
+            uid: 7002,
+            raw: rawEmail,
+            size: Buffer.byteLength(rawEmail)
+        }]
+    });
+
+    // Default behavior keeps real text/plain unchanged
+    const defaultRes = await server.readEmails([7002], 'INBOX');
+    assert.match(defaultRes.content[0].text, /Your invoice #9912 for \$89\.00 is attached/);
+    assert.doesNotMatch(defaultRes.content[0].text, /HTML ONLY EXTRA BANNER/);
+
+    // Explicit preferHtml: true converts text/html instead
+    const htmlRes = await server.readEmails([7002], 'INBOX', { preferHtml: true });
+    assert.match(htmlRes.content[0].text, /HTML ONLY EXTRA BANNER/);
+    assert.match(htmlRes.content[0].text, /Invoice \| #9912/);
+    assert.match(htmlRes.content[0].text, /Total \| \$89\.00/);
+
+    // Direct helper check: content-disparity stub detection without magic keywords
+    const tinyStub = 'Open this message to view details.';
+    const richHtml = `<p>${'Account activity summary row. '.repeat(20)}</p>`;
+    assert.equal(isHtmlOnlyPlainStub(tinyStub, htmlToText(richHtml)), true);
+    assert.match(selectEmailBody(tinyStub, richHtml), /Account activity summary row\./);
 });

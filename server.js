@@ -154,22 +154,24 @@ export async function extractAttachmentText(buffer, contentType = '', filename =
 }
 
 /**
- * Convert HTML email content into clean, readable plain text.
+ * Convert HTML email content into clean, readable plain text,
+ * preserving line breaks, table cell values, and important links
+ * while stripping <style>, <script>, and tracking/preheader noise.
  */
 export function htmlToText(html) {
     if (!html || typeof html !== 'string') return '';
 
     let text = html;
 
-    // Remove head, style, script, noscript blocks and HTML comments
+    // Remove head, title, style, script, noscript blocks and HTML comments
     text = text.replace(/<!--[\s\S]*?-->/g, '');
-    text = text.replace(/<(head|style|script|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+    text = text.replace(/<(head|title|style|script|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
 
     // Preserve link destinations for http(s) and mailto links when text differs,
     // stripping tracking query parameters and omitting ultra-long opaque redirect URLs when anchor text exists
     text = text.replace(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, inner) => {
-        const cleanInner = inner.replace(/<[^>]+>/g, '').trim();
-        const rawHref = href.trim();
+        const cleanInner = inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        const rawHref = href.replace(/&amp;/gi, '&').trim();
         if (!rawHref || !/^(https?:|mailto:)/i.test(rawHref)) {
             return cleanInner;
         }
@@ -188,6 +190,8 @@ export function htmlToText(html) {
     text = text.replace(/<br\s*\/?>/gi, '\n');
     text = text.replace(/<hr\s*\/?>/gi, '\n---\n');
     text = text.replace(/<li\b[^>]*>/gi, '\n- ');
+    // Preserve horizontal separation between sibling table cells on the same row
+    text = text.replace(/<\/t[dh]>\s*<t[dh]\b[^>]*>/gi, '\t');
     text = text.replace(/<\/(p|div|tr|li|h[1-6]|blockquote|section|article|header|footer|table)>/gi, '\n');
     text = text.replace(/<(p|div|tr|h[1-6]|blockquote|section|article)\b[^>]*>/gi, '\n');
     text = text.replace(/<\/(td|th)>/gi, ' ');
@@ -213,7 +217,10 @@ export function htmlToText(html) {
         '&lsquo;': "'",
         '&rsquo;': "'",
         '&ldquo;': '"',
-        '&rdquo;': '"'
+        '&rdquo;': '"',
+        '&zwnj;': '',
+        '&zwj;': '',
+        '&shy;': ''
     };
     text = text.replace(/&[a-zA-Z]+;|&#\d+;|&#x[0-9a-fA-F]+;/g, (entity) => {
         const lower = entity.toLowerCase();
@@ -229,13 +236,110 @@ export function htmlToText(html) {
         return entity;
     });
 
-    // Normalize line whitespace and collapse excessive blank lines
+    // Remove invisible preheader padding characters (zero-width spaces, soft hyphens, combining grapheme joiners)
+    text = text.replace(/[\u00AD\u034F\u200B-\u200F\uFEFF]/g, '');
+
+    // Normalize line whitespace, format multi-cell table rows cleanly (dropping empty layout cells),
+    // and collapse excessive blank lines
     const lines = text
         .replace(/\r\n?/g, '\n')
         .split('\n')
-        .map(line => line.replace(/[ \t]+/g, ' ').trim());
+        .map((line) => {
+            if (line.includes('\t')) {
+                const cells = line
+                    .split('\t')
+                    .map(cell => cell.replace(/[ \t]+/g, ' ').trim())
+                    .filter(Boolean);
+                return cells.join(' | ');
+            }
+            return line.replace(/[ \t]+/g, ' ').trim();
+        });
 
     return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+const STRONG_HTML_STUB_RE = /(not\s+support\s+html|doesn['’]t\s+support\s+html|does\s+not\s+support\s+html|cannot\s+(?:display|view|render)\s+html|unable\s+to\s+(?:display|view|render)\s+html|html[\s-]+formatted\s+email|html[\s-]+capable\s+email|html[\s-]+enabled\s+email|requires\s+(?:an?\s+)?html|plain[\s-]+text\s+version\s+is\s+not\s+available|view\s+the\s+html\s+version)/i;
+const SOFT_HTML_STUB_RE = /(view\s+this\s+(?:email|message)\s+in\s+(?:a|your)\s+(?:web\s+)?browser|open\s+this\s+(?:email|message)\s+in\s+(?:a|your)\s+(?:web\s+)?browser|view\s+(?:this|it)\s+as\s+a\s+web\s+page|having\s+trouble\s+viewing\s+this\s+(?:email|message)|please\s+enable\s+html|turn\s+on\s+html)/i;
+
+/**
+ * Measure meaningful prose/data length after stripping raw URLs and collapsing whitespace.
+ */
+function meaningfulTextLength(text) {
+    if (!text || typeof text !== 'string') return 0;
+    return text
+        .replace(/https?:\/\/\S+/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .length;
+}
+
+/**
+ * Detect when a multipart/alternative text/plain part is an HTML-only fallback stub
+ * rather than the real email body (e.g. Synchrony/CareCredit "does not support HTML").
+ */
+export function isHtmlOnlyPlainStub(plainText, htmlConverted) {
+    if (!plainText || !htmlConverted) return false;
+    const cleanPlain = plainText.trim();
+    const cleanHtml = htmlConverted.trim();
+    if (!cleanPlain || !cleanHtml) return false;
+
+    const plainLen = meaningfulTextLength(cleanPlain);
+    const htmlLen = meaningfulTextLength(cleanHtml);
+    if (htmlLen === 0) return false;
+
+    // 1. Explicit "email client does not support HTML" / "HTML formatted email" stub
+    if (STRONG_HTML_STUB_RE.test(cleanPlain) && (htmlLen > plainLen || htmlLen >= 80)) {
+        return true;
+    }
+
+    // 2. Short "view this email in a browser" stub where HTML has substantially more content
+    if (SOFT_HTML_STUB_RE.test(cleanPlain) && plainLen < 350 && htmlLen >= Math.max(plainLen * 1.5, 120)) {
+        return true;
+    }
+
+    // 3. Severe content disparity: tiny plain-text placeholder vs rich HTML body
+    if (plainLen < 120 && htmlLen >= 300 && htmlLen >= plainLen * 3) {
+        return true;
+    }
+    if (plainLen < 220 && htmlLen >= 500 && htmlLen >= plainLen * 4) {
+        return true;
+    }
+
+    return false;
+}
+
+/**
+ * Choose the best readable body from text/plain and text/html parts.
+ * Uses text/plain for normal emails, but falls back to htmlToText(htmlText) when
+ * preferHtml is true or when text/plain is detected as an HTML-only stub.
+ */
+export function selectEmailBody(plainText, htmlText, options = {}) {
+    const { preferHtml = false } = options;
+    const cleanPlain = typeof plainText === 'string' ? plainText.trim() : '';
+    const hasHtml = typeof htmlText === 'string' && htmlText.trim().length > 0;
+
+    if (preferHtml && hasHtml) {
+        const converted = htmlToText(htmlText);
+        if (converted) return converted;
+    }
+
+    if (cleanPlain && hasHtml) {
+        const converted = htmlToText(htmlText);
+        if (converted && isHtmlOnlyPlainStub(cleanPlain, converted)) {
+            return converted;
+        }
+        return cleanPlain;
+    }
+
+    if (cleanPlain) {
+        return cleanPlain;
+    }
+
+    if (hasHtml) {
+        return htmlToText(htmlText);
+    }
+
+    return '';
 }
 
 /**
@@ -369,6 +473,7 @@ export async function parseEmailContent(rawInput, options = {}) {
     const {
         struct = null,
         maxBodyChars = DEFAULT_MAX_BODY_CHARS,
+        preferHtml = false,
         depth = 0,
         maxDepth = 3
     } = options;
@@ -380,12 +485,8 @@ export async function parseEmailContent(rawInput, options = {}) {
 
     const parsed = await simpleParser(rawBuffer);
 
-    let primaryBody = '';
-    if (typeof parsed.text === 'string' && parsed.text.trim().length > 0) {
-        primaryBody = parsed.text.trim();
-    } else if (typeof parsed.html === 'string' && parsed.html.trim().length > 0) {
-        primaryBody = htmlToText(parsed.html);
-    } else if (typeof parsed.textAsHtml === 'string' && parsed.textAsHtml.trim().length > 0) {
+    let primaryBody = selectEmailBody(parsed.text, parsed.html, { preferHtml });
+    if (!primaryBody && typeof parsed.textAsHtml === 'string' && parsed.textAsHtml.trim().length > 0) {
         primaryBody = htmlToText(parsed.textAsHtml);
     }
 
@@ -404,6 +505,7 @@ export async function parseEmailContent(rawInput, options = {}) {
             try {
                 const nested = await parseEmailContent(att.content, {
                     maxBodyChars,
+                    preferHtml,
                     depth: depth + 1,
                     maxDepth
                 });
@@ -559,7 +661,7 @@ class YahooMailMCPServer {
         const server = new Server(
             {
                 name: 'yahoo-mail-mcp',
-                version: '3.2.1',
+                version: '3.2.2',
             },
             {
                 capabilities: {
@@ -628,6 +730,11 @@ class YahooMailMCPServer {
                                 maxBodyChars: {
                                     type: 'number',
                                     description: 'Optional max body characters per email (default: 20,000, max: 50,000)'
+                                },
+                                preferHtml: {
+                                    type: 'boolean',
+                                    description: 'Optional: prefer converting text/html to readable plain text even when text/plain is present (default: false; HTML-only fallback stubs are automatically replaced with text/html)',
+                                    default: false
                                 }
                             },
                             required: ['uids']
@@ -1044,7 +1151,10 @@ class YahooMailMCPServer {
                         return await this.listEmails(args?.count || 10, args?.folder || 'INBOX', args?.offset || 0);
 
                     case 'read_email':
-                        return await this.readEmail(args.uids, args.folder, { maxBodyChars: args?.maxBodyChars });
+                        return await this.readEmail(args.uids, args.folder, {
+                            maxBodyChars: args?.maxBodyChars,
+                            preferHtml: Boolean(args?.preferHtml)
+                        });
 
                     case 'get_attachment':
                         return await this.getAttachment(args, context);
@@ -1951,6 +2061,7 @@ class YahooMailMCPServer {
         const maxBodyChars = Number.isFinite(requestedMax) && requestedMax > 0
             ? Math.min(requestedMax, MAX_BODY_CHARS_CAP)
             : DEFAULT_MAX_BODY_CHARS;
+        const preferHtml = Boolean(options.preferHtml);
 
         return this.withImap(async (imap) => {
             await new Promise((resolve, reject) => {
@@ -2067,12 +2178,11 @@ class YahooMailMCPServer {
                         else if (tp.subtype === 'html') htmlParts.push(decoded);
                     }
 
-                    let bodyText = '';
-                    if (plainParts.length > 0) {
-                        bodyText = plainParts.join('\n\n').trim();
-                    } else if (htmlParts.length > 0) {
-                        bodyText = htmlToText(htmlParts.join('\n\n'));
-                    }
+                    let bodyText = selectEmailBody(
+                        plainParts.join('\n\n'),
+                        htmlParts.join('\n\n'),
+                        { preferHtml }
+                    );
                     if (!bodyText) {
                         bodyText = 'No content available';
                     }
@@ -2161,7 +2271,8 @@ class YahooMailMCPServer {
 
                                     const parsed = await parseEmailContent(rawBuffer, {
                                         struct: attrs?.struct || null,
-                                        maxBodyChars
+                                        maxBodyChars,
+                                        preferHtml
                                     });
 
                                     emails.push({
@@ -3717,7 +3828,7 @@ class YahooMailMCPServer {
             res.json({
                 status: 'ok',
                 service: 'yahoo-mail-mcp',
-                version: '3.2.1',
+                version: '3.2.2',
                 timestamp: new Date().toISOString(),
                 environment: {
                     nodeVersion: process.version,
@@ -3922,7 +4033,7 @@ class YahooMailMCPServer {
         app.get('/', (req, res) => {
             res.json({
                 name: 'Yahoo Mail MCP Server',
-                version: '3.2.1',
+                version: '3.2.2',
                 description: 'MCP server for Yahoo Mail access via IMAP',
                 endpoints: {
                     health: '/health',
