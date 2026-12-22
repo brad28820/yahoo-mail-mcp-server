@@ -626,7 +626,7 @@ export async function postOneClickUnsubscribe(urlString, options = {}) {
                 headers: {
                     'Content-Type': 'application/x-www-form-urlencoded',
                     'Content-Length': Buffer.byteLength(body),
-                    'User-Agent': 'yahoo-mail-mcp-server/3.3.0'
+                    'User-Agent': 'yahoo-mail-mcp-server/3.3.1'
                 },
                 servername: validated.url.hostname.replace(/^\[|\]$/g, ''),
                 timeout: timeoutMs,
@@ -1201,7 +1201,7 @@ class YahooMailMCPServer {
         const server = new Server(
             {
                 name: 'yahoo-mail-mcp',
-                version: '3.3.0',
+                version: '3.3.1',
             },
             {
                 capabilities: {
@@ -4078,9 +4078,10 @@ class YahooMailMCPServer {
     }
 
     /**
-     * Dedicated header inspection tool (returns authentication results, routing, threading, and unsubscribe headers).
+     * Internal helper: fetch and parse full RFC822 headers for a UID (uses BODY.PEEK[HEADER]
+     * because Yahoo IMAP omits non-indexed headers like List-Unsubscribe from HEADER.FIELDS).
      */
-    async getEmailHeaders(uid, folder = 'INBOX') {
+    async _getEmailHeadersData(uid, folder = 'INBOX') {
         if (!Number.isInteger(uid) || uid <= 0) {
             throw new Error('uid must be a positive integer');
         }
@@ -4089,7 +4090,7 @@ class YahooMailMCPServer {
             this._fetchRawHeadersForUid(imap, uid, folder, 'HEADER')
         );
 
-        const payload = {
+        return {
             uid,
             folder,
             messageId: parsed['message-id']?.[0] || null,
@@ -4105,6 +4106,13 @@ class YahooMailMCPServer {
             listUnsubscribePost: parsed['list-unsubscribe-post']?.join('; ') || null,
             authenticationResults: parseAuthenticationResults(parsed['authentication-results'])
         };
+    }
+
+    /**
+     * Dedicated header inspection tool (returns authentication results, routing, threading, and unsubscribe headers).
+     */
+    async getEmailHeaders(uid, folder = 'INBOX') {
+        const payload = await this._getEmailHeadersData(uid, folder);
 
         return {
             content: [{
@@ -4118,22 +4126,10 @@ class YahooMailMCPServer {
      * Inspect RFC 2369 / RFC 8058 List-Unsubscribe headers for a single email (never reads body links).
      */
     async getUnsubscribeInfo(uid, folder = 'INBOX') {
-        if (!Number.isInteger(uid) || uid <= 0) {
-            throw new Error('uid must be a positive integer');
-        }
-
-        const parsed = await this.withImap((imap) =>
-            this._fetchRawHeadersForUid(
-                imap,
-                uid,
-                folder,
-                'HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)'
-            )
-        );
-
+        const headers = await this._getEmailHeadersData(uid, folder);
         const info = parseListUnsubscribeHeaders(
-            parsed['list-unsubscribe'],
-            parsed['list-unsubscribe-post']
+            headers.listUnsubscribe,
+            headers.listUnsubscribePost
         );
 
         return {
@@ -4153,22 +4149,10 @@ class YahooMailMCPServer {
      * Never clicks arbitrary body links, never sends mailto: emails, and enforces strict SSRF protection.
      */
     async unsubscribeEmail(uid, folder = 'INBOX', dryRun = false, httpOptions = {}) {
-        if (!Number.isInteger(uid) || uid <= 0) {
-            throw new Error('uid must be a positive integer');
-        }
-
-        const parsed = await this.withImap((imap) =>
-            this._fetchRawHeadersForUid(
-                imap,
-                uid,
-                folder,
-                'HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)'
-            )
-        );
-
+        const headers = await this._getEmailHeadersData(uid, folder);
         const info = parseListUnsubscribeHeaders(
-            parsed['list-unsubscribe'],
-            parsed['list-unsubscribe-post']
+            headers.listUnsubscribe,
+            headers.listUnsubscribePost
         );
 
         if (!info.supportsOneClick) {
@@ -5583,7 +5567,7 @@ class YahooMailMCPServer {
             res.json({
                 status: 'ok',
                 service: 'yahoo-mail-mcp',
-                version: '3.3.0',
+                version: '3.3.1',
                 timestamp: new Date().toISOString(),
                 environment: {
                     nodeVersion: process.version,
@@ -5788,7 +5772,7 @@ class YahooMailMCPServer {
         app.get('/', (req, res) => {
             res.json({
                 name: 'Yahoo Mail MCP Server',
-                version: '3.3.0',
+                version: '3.3.1',
                 description: 'MCP server for Yahoo Mail access via IMAP',
                 endpoints: {
                     health: '/health',

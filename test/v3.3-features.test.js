@@ -648,3 +648,58 @@ test('listTopSenders aggregates sender volume, domain, unreadCount, and latestDa
     assert.equal(data.senders[1].count, 1);
     assert.equal(data.senders[1].unreadCount, 0);
 });
+
+test('regression: get_unsubscribe_info and unsubscribe_email fetch full HEADER (avoiding Yahoo HEADER.FIELDS omission) and agree with get_email_headers', async () => {
+    const rawFullHeader = [
+        'From: Promo Newsletter <news@mailer.example.com>',
+        'To: brad@yahoo.com',
+        'Subject: Weekly Deals',
+        'Date: Tue, 22 Dec 2026 09:00:00 -0800',
+        'Message-ID: <deals-720228@mailer.example.com>',
+        'List-Unsubscribe: <mailto:unsub-720228@mailer.example.com>, <https://mailer.example.com/unsub?uid=720228>',
+        'List-Unsubscribe-Post: List-Unsubscribe=One-Click',
+        ''
+    ].join('\r\n');
+
+    const fetchSpecsSeen = [];
+    const server = new YahooMailMCPServer();
+    server.createImapConnection = async () => ({
+        openBox: (f, ro, cb) => process.nextTick(() => cb(null, {})),
+        fetch: (uids, opts) => {
+            fetchSpecsSeen.push(opts.bodies);
+            const emitter = new EventEmitter();
+            process.nextTick(() => {
+                const msg = new EventEmitter();
+                emitter.emit('message', msg, 1);
+                const s = new PassThrough();
+                msg.emit('body', s, { which: opts.bodies });
+                // Simulate Yahoo IMAP quirk: HEADER.FIELDS (LIST-UNSUBSCRIBE ...) returns empty,
+                // while full HEADER returns the complete header block.
+                const payload = opts.bodies === 'HEADER' ? rawFullHeader : '\r\n';
+                s.end(Buffer.from(payload, 'utf8'));
+                msg.emit('attributes', { uid: 720228, flags: [] });
+                msg.emit('end');
+                emitter.emit('end');
+            });
+            return emitter;
+        },
+        end: () => {}
+    });
+
+    const hdrData = JSON.parse((await server.getEmailHeaders(720228, 'INBOX')).content[0].text);
+    const unsubInfo = JSON.parse((await server.getUnsubscribeInfo(720228, 'INBOX')).content[0].text);
+    const dryRun = JSON.parse((await server.unsubscribeEmail(720228, 'INBOX', true, {
+        lookupFn: async () => [{ address: '93.184.216.34', family: 4 }]
+    })).content[0].text);
+
+    assert.deepEqual(fetchSpecsSeen, ['HEADER', 'HEADER', 'HEADER'], 'All three tools must fetch full HEADER');
+    assert.equal(hdrData.listUnsubscribePost, 'List-Unsubscribe=One-Click');
+    assert.equal(unsubInfo.supportsOneClick, true);
+    assert.equal(unsubInfo.httpsUrl, 'https://mailer.example.com/unsub?uid=720228');
+    assert.equal(unsubInfo.mailto, 'mailto:unsub-720228@mailer.example.com');
+    assert.equal(unsubInfo.rawHeaders.listUnsubscribe, hdrData.listUnsubscribe);
+    assert.equal(unsubInfo.rawHeaders.listUnsubscribePost, hdrData.listUnsubscribePost);
+    assert.equal(dryRun.dryRun, true);
+    assert.equal(dryRun.url, 'https://mailer.example.com/unsub?uid=720228');
+    assert.equal(dryRun.body, 'List-Unsubscribe=One-Click');
+});
